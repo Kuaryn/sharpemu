@@ -376,16 +376,22 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 inserted.MarkBufferModified();
             }
 
-            foreach (var candidate in candidates)
+            // A synced resize sibling already holds the newest content in its own layout: handing
+            // the other size over through guest memory would refresh it from bytes laid out for
+            // the other extent (port of edea2afa onto #1130's handover).
+            if (!SyncResizedSibling(result))
             {
-                if (_slots.TryGet(candidate) is { IsGpuModified: true } overlapped &&
-                    overlapped.Description.Data.Address == inserted.Description.Data.Address &&
-                    (overlapped.Description.Extent.Width != inserted.Description.Extent.Width ||
-                     overlapped.Description.Extent.Height != inserted.Description.Extent.Height ||
-                     overlapped.Description.Pitch != inserted.Description.Pitch))
+                foreach (var candidate in candidates)
                 {
-                    _insertedOverGpuImages = result;
-                    break;
+                    if (_slots.TryGet(candidate) is { IsGpuModified: true } overlapped &&
+                        overlapped.Description.Data.Address == inserted.Description.Data.Address &&
+                        (overlapped.Description.Extent.Width != inserted.Description.Extent.Width ||
+                         overlapped.Description.Extent.Height != inserted.Description.Extent.Height ||
+                         overlapped.Description.Pitch != inserted.Description.Pitch))
+                    {
+                        _insertedOverGpuImages = result;
+                        break;
+                    }
                 }
             }
         }
