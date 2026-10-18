@@ -611,6 +611,30 @@ public sealed partial class GuestImageCache
                (_keepRecurringAliases && lastUse + 1 == _collectionTick && cached.PreviousUseTick != ulong.MaxValue && cached.PreviousUseTick + 2 == _collectionTick);
     }
 
+    // Memory keeps its bytes when another image or a buffer write reuses part of it. An image
+    // whose GPU contents never reached guest memory reads them back to guest memory
+    // before it is dropped, so a later image over those bytes starts from them, not from stale
+    // guest memory. False when the contents cannot be copied; they are lost as before.
+    private bool PublishBeforeDrop(ResourceSlotIdentifier imageIdentifier)
+    {
+        var image = _slots[imageIdentifier];
+        if (!image.IsGpuModified || image.DepthOwner.IsValid || !image.SafeToDownload || !CanReadBack(image))
+        {
+            return false;
+        }
+
+        // Port note: main's buffer writeback (ObtainBufferForImageWriteBack/CompleteImageWriteBack)
+        // obtains its buffer outside the cache lock; overlap resolution holds it, so this uses the
+        // readback to guest memory that collection already uses under the lock.
+        if (!TryDownloadToGuest(imageIdentifier))
+        {
+            return false;
+        }
+
+        image.ClearGpuModified();
+        return true;
+    }
+
     private OverlapResolution ResolveOverlap(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier cachedImageIdentifier, ResourceSlotIdentifier mergedImageIdentifier)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageOverlap);
@@ -619,6 +643,11 @@ public sealed partial class GuestImageCache
         {
             return new OverlapResolution(mergedImageIdentifier);
         }
+
+        // Resolving can allocate a replacement, and an allocation under memory pressure collects
+        // images not used this tick. The image being resolved is the copy source of that
+        // replacement; touching it keeps it out of the collection.
+        TouchImage(cached);
 
         ref var cachedInfo = ref cached.Description;
         var currentTick = _scheduler.CurrentTick;
@@ -671,6 +700,7 @@ public sealed partial class GuestImageCache
             {
                 if (safeToDelete)
                 {
+                    PublishBeforeDrop(cachedImageIdentifier);
                     ParkOrReleaseImage(cachedImageIdentifier);
                 }
 
@@ -762,6 +792,7 @@ public sealed partial class GuestImageCache
 
         if (requested.Data.Address >= cachedInfo.Data.Address && safeToDelete)
         {
+            PublishBeforeDrop(cachedImageIdentifier);
             ParkOrReleaseImage(cachedImageIdentifier);
         }
 
