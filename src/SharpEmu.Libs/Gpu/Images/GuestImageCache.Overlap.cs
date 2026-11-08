@@ -301,6 +301,12 @@ public sealed partial class GuestImageCache
         image.ContentSequence = newestContents;
     }
 
+    // Whether the depth image's stencil aspect can be copied now: a single-sample native
+    // image while commands are recorded (from 260d35d0, which this tree does not carry).
+    private bool CanWriteBackStencilPlane(CachedImage depth) =>
+        _scheduler.Active && !depth.DepthOwner.IsValid && depth.Description.IsDepth && depth.Description.HasStencil &&
+        depth.Backing.Exists && depth.Description.Samples == 1 && depth.Backing.Samples == 1;
+
     private static bool IsSameLayoutAlias(in ImageDescription image, in ImageDescription alias) =>
         !alias.IsDepth && alias.Data == image.Data && SameExtent(alias.Extent, image.Extent) && alias.Type == image.Type &&
         alias.Samples == image.Samples && alias.BytesPerBlock == image.BytesPerBlock && alias.TileMode == image.TileMode &&
