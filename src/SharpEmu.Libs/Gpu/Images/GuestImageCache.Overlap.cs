@@ -615,6 +615,14 @@ public sealed partial class GuestImageCache
     // whose GPU contents never reached guest memory reads them back to guest memory
     // before it is dropped, so a later image over those bytes starts from them, not from stale
     // guest memory. False when the contents cannot be copied; they are lost as before.
+    // Main parks a dropped image with its contents (ParkOrReleaseImage); only an image it releases
+    // loses them, so only that one publishes first.
+    private bool WillParkOnDrop(ResourceSlotIdentifier imageIdentifier)
+    {
+        var image = _slots[imageIdentifier];
+        return !image.Parked && !image.DepthOwner.IsValid && image.Description.Samples <= 1;
+    }
+
     private bool PublishBeforeDrop(ResourceSlotIdentifier imageIdentifier)
     {
         var image = _slots[imageIdentifier];
@@ -695,7 +703,11 @@ public sealed partial class GuestImageCache
             {
                 if (safeToDelete)
                 {
-                    PublishBeforeDrop(cachedImageIdentifier);
+                    if (!WillParkOnDrop(cachedImageIdentifier))
+                    {
+                        PublishBeforeDrop(cachedImageIdentifier);
+                    }
+
                     ParkOrReleaseImage(cachedImageIdentifier);
                 }
 
@@ -787,7 +799,11 @@ public sealed partial class GuestImageCache
 
         if (requested.Data.Address >= cachedInfo.Data.Address && safeToDelete)
         {
-            PublishBeforeDrop(cachedImageIdentifier);
+            if (!WillParkOnDrop(cachedImageIdentifier))
+            {
+                PublishBeforeDrop(cachedImageIdentifier);
+            }
+
             ParkOrReleaseImage(cachedImageIdentifier);
         }
 

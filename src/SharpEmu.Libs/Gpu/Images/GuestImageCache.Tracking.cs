@@ -185,7 +185,7 @@ public sealed partial class GuestImageCache
     private void ParkOrReleaseImage(ResourceSlotIdentifier imageIdentifier)
     {
         var image = _slots[imageIdentifier];
-        var park = !image.Parked && !image.DepthOwner.IsValid && image.Description.Samples <= 1;
+        var park = WillParkOnDrop(imageIdentifier);
         if (!park)
         {
             Interlocked.Increment(ref _parkReleases);
