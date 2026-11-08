@@ -586,7 +586,11 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
     {
         // A surface fast-cleared and only sampled has no CB clear word: the register code (0x20)
         // never decodes there, every fixed code decodes to its own colour.
-        var decode = PresenterUnderTest.PresenterType.GetMethod("TryDecodeDccClear", BindingFlags.NonPublic | BindingFlags.Static)!;
+        // On main the decoder lives in a nested recording type of the presenter.
+        var decode = PresenterUnderTest.PresenterType.GetMethod("TryDecodeDccClear", BindingFlags.NonPublic | BindingFlags.Static) ??
+            PresenterUnderTest.PresenterType.DeclaringType!.GetNestedTypes(BindingFlags.NonPublic)
+                .Select(type => type.GetMethod("TryDecodeDccClear", BindingFlags.NonPublic | BindingFlags.Static))
+                .First(method => method is not null)!;
         var arguments = new object?[] { code, false, fixedSupported, default(ClearColorValue), default(ClearColorValue) };
         var decoded = (bool)decode.Invoke(null, arguments)!;
         var value = (ClearColorValue)arguments[4]!;
