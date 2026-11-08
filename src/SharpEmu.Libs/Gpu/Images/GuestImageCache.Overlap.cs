@@ -240,7 +240,7 @@ public sealed partial class GuestImageCache
 
     // Two sizes of one surface, as a dynamic-resolution title alternates between them.
     private static bool IsResizeSibling(in ImageDescription image, in ImageDescription candidate) =>
-        !candidate.IsDepth && candidate.Data.Address == image.Data.Address && candidate.Data.Size != image.Data.Size &&
+        !candidate.IsDepth && !candidate.IsVolume && !image.IsVolume && candidate.Data.Address == image.Data.Address && candidate.Data.Size != image.Data.Size &&
         !SameExtent(candidate.Extent, image.Extent) && candidate.Type == image.Type &&
         candidate.Samples == image.Samples && candidate.BytesPerBlock == image.BytesPerBlock &&
         candidate.TileMode == image.TileMode && candidate.Resources == image.Resources &&
@@ -616,7 +616,10 @@ public sealed partial class GuestImageCache
             // extent (which would paint the target at a mismatched resolution). An equal
             // allocation re-described with another extent is the growth case above, not a
             // resolution switch.
-            if (requested.Data.Size != cachedInfo.Data.Size && requested.PixelFormat == cachedInfo.PixelFormat &&
+            // Port note: volumes are excluded, since main grows a volume that gained slices from the
+            // shallower one (below) and a dynamic-resolution switch is a 2D surface.
+            if (!requested.IsVolume && !cachedInfo.IsVolume &&
+                requested.Data.Size != cachedInfo.Data.Size && requested.PixelFormat == cachedInfo.PixelFormat &&
                 requested.Type == cachedInfo.Type && requested.Samples == cachedInfo.Samples &&
                 requested.TileMode == cachedInfo.TileMode && requested.Resources == cachedInfo.Resources &&
                 !SameExtent(requested.Extent, cachedInfo.Extent))
