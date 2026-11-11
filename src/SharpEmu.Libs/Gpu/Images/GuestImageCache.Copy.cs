@@ -96,6 +96,13 @@ public sealed partial class GuestImageCache
         CopyWholeImage(destinationId, selected);
         destination.Uses.DepthTarget = true;
         TakeGpuOwnership(destination);
+        if ((PopinVariant & PopinFixVariant.DepthCopy) != 0)
+        {
+            // The native depth copy bypasses storage/color acquisition, including its readback schedule.
+            // Depth replacements may be tiled; the existing depth download handles that layout.
+            if (_scheduledReadbacks.Add(destinationId))
+                NotePopin("depth_copy_unscheduled", destination, ref _popinDepthCopies);
+        }
         return true;
     }
 

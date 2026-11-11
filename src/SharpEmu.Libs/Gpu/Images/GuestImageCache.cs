@@ -45,6 +45,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private ulong _collectionTick;
     private uint _queryEpoch;
     private bool _readbackLinearImages;
+    internal PopinFixVariant PopinVariant { get; set; } = PopinFix.Variant;
     private bool _disposed;
     private readonly Action _reportAllocationFailure;
     private ulong _createdImageCount;

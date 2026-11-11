@@ -99,6 +99,7 @@ public sealed class PageGuard : IDisposable
         public int Lock;
         public readonly PageCounts[] Pages = new PageCounts[PagesPerBlock];
         public long[]? WriteRestorations;
+        public ushort[]? ReadCounts;
     }
 
     // This lock runs in the fault handler. It must not allocate.
@@ -142,6 +143,11 @@ public sealed class PageGuard : IDisposable
     public CpuStackRanges Stacks { get; } = new();
 
     internal GuestWriteReservations ManagedWrites { get; } = new();
+
+    // Opt-in image readback shares pages with the buffer tracker and image aliases. Keep the
+    // compact single-reader ledger until a cache explicitly needs independent read watches.
+    private bool _sharedReadWatches;
+    public void EnableSharedReadWatches() => _sharedReadWatches = true;
 
     public void Dispose()
     {
@@ -410,6 +416,12 @@ public sealed class PageGuard : IDisposable
         using var _ = new BlockLock(block);
         // Allocate before adding protection, never while resolving a fault.
         if (track) block.WriteRestorations ??= new long[PagesPerBlock];
+        if (track && isRead && _sharedReadWatches && block.ReadCounts == null)
+        {
+            block.ReadCounts = new ushort[PagesPerBlock];
+            for (var index = 0; index < PagesPerBlock; index++)
+                block.ReadCounts[index] = (ushort)block.Pages[index].ReadWatchCount;
+        }
         var update = new BlockUpdate(blockBase, track, isRead, cause);
         if (masked)
         {
@@ -439,7 +451,17 @@ public sealed class PageGuard : IDisposable
             var address = update.BlockBase + (ulong)pageIndex * PageBytes;
             var guest = update.Guest.At(Permissions, address);
             var oldAllowedAccess = Derive(guest, pages[pageIndex].GetAllowedAccess());
-            pages[pageIndex].ChangeWatchCount(update.Track ? 1 : -1, update.IsRead, address);
+            if (update.IsRead && block.ReadCounts is { } readers)
+            {
+                var previous = readers[pageIndex];
+                var next = previous + (update.Track ? 1 : -1);
+                if (next < 0 || next > ushort.MaxValue)
+                    OnFatal($"The shared read watch count is invalid at 0x{address:X16}: {next}.");
+                readers[pageIndex] = (ushort)next;
+                if (previous == 0 || next == 0)
+                    pages[pageIndex].ChangeWatchCount(update.Track ? 1 : -1, true, address);
+            }
+            else pages[pageIndex].ChangeWatchCount(update.Track ? 1 : -1, update.IsRead, address);
             var newAllowedAccess = Derive(guest, pages[pageIndex].GetAllowedAccess());
             if (block.WriteRestorations is { } restorations)
             {

@@ -36,6 +36,25 @@ public sealed class PageGuardTests : IDisposable
     }
 
     [Fact]
+    public void Popin_SharedReadWatchesSurviveEitherOwnersRelease()
+    {
+        using var guard = new PageGuard(_space);
+        // A buffer may already own the page before the first image read watch opts in.
+        guard.AddWatch(0x10000, 0x1000, blockReads: true);
+        guard.EnableSharedReadWatches();
+        guard.AddWatch(0x10000, 0x1000, blockReads: true);
+        guard.AddWatch(0x10000, 0x1000, blockReads: false);
+        guard.RemoveWatch(0x10000, 0x1000, blockReads: true);
+        Assert.False(guard.Allows(0x10000, FaultKind.Read));
+        guard.RemoveWatch(0x10000, 0x1000, blockReads: true);
+        Assert.True(guard.Allows(0x10000, FaultKind.Read));
+        Assert.False(guard.Allows(0x10000, FaultKind.Write));
+        guard.RemoveWatch(0x10000, 0x1000, blockReads: false);
+        Assert.True(guard.Allows(0x10000, FaultKind.Write));
+        Assert.Empty(_fatals);
+    }
+
+    [Fact]
     public void AddWatch_CoalescesPagesIntoOneProtectCall()
     {
         using var guard = new PageGuard(_space);

@@ -31,6 +31,7 @@ public sealed partial class GuestImageCache
         }
 
         image.Registered = true;
+        if ((PopinVariant & PopinFixVariant.ImageRead) != 0) image.PopinGpuWrite = ArmPopinReadWatch;
         InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
         image.RecencyEntryIndex = _recencyQueue.Insert(imageIdentifier, _collectionTick);
         image.PreviousUseTick = ulong.MaxValue;
@@ -46,6 +47,7 @@ public sealed partial class GuestImageCache
         }
 
         UnwatchImage(imageIdentifier);
+        image.PopinGpuWrite = null;
         if (!ImagePageOwnerTable.TryGetPageRange(image.Description.Data.Address, image.Description.Data.Size, out var first, out var lastExclusive))
         {
             throw SubmissionScheduler.Fatal($"The registered image is outside the guest address space: address=0x{image.Description.Data.Address:X16} size=0x{image.Description.Data.Size:X}.");
@@ -366,6 +368,7 @@ public sealed partial class GuestImageCache
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageTracking);
         var image = _slots[imageIdentifier];
+        ReleasePopinReadWatch(image);
         if (!image.IsWatched)
         {
             return;
@@ -392,6 +395,7 @@ public sealed partial class GuestImageCache
 
         var address = (begin + TrackerLayout.PageBytes) & ~(TrackerLayout.PageBytes - 1);
         var size = address - begin;
+        TrimPopinReadWatch(image, address, image.Description.Data.End);
         image.WatchBegin = address;
         if (image.WatchBegin == image.WatchEnd)
         {
@@ -415,6 +419,7 @@ public sealed partial class GuestImageCache
 
         var address = end & ~(TrackerLayout.PageBytes - 1);
         var size = end - address;
+        TrimPopinReadWatch(image, image.Description.Data.Address, address);
         image.WatchEnd = address;
         if (image.WatchBegin == image.WatchEnd)
         {
@@ -678,13 +683,13 @@ public sealed partial class GuestImageCache
     // so such an image is not published, unless a raw binding about to be written is exactly the image's
     // range. A formatted write takes the ownership of the whole images under it too, which then publish as
     // well. The buffer is obtained outside the lock; contents that cannot be copied are lost as before.
-    private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false)
+    private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false, bool includeParked = false)
     {
         var published = false;
         List<ResourceSlotIdentifier>? partlyWritten = null;
         using (var held = _lock.Hold())
         {
-            foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
+            foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: includeParked))
             {
                 var image = _slots[imageIdentifier];
                 var range = image.Description.Data;
@@ -891,6 +896,27 @@ public sealed partial class GuestImageCache
             {
                 var image = _slots.TryGet(owners[ownerIndex]);
                 if (image is not null && !image.DepthOwner.IsValid && image.GpuOverlaps(address, size)) return true;
+            }
+        }
+        return false;
+    }
+
+    // A GPU-modified image over the range whose contents are not yet in a buffer. An image the CPU or a
+    // buffer wrote over since holds superseded contents; memory is newer.
+    private bool HasUnsynchronizedGpuImage(ulong address, ulong size)
+    {
+        if (!IsValidRange(address, size)) return false;
+        using var held = _lock.Hold();
+        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive)) return false;
+        for (var page = first; page < lastExclusive; page++)
+        {
+            var owners = _pageOwners.Find(page);
+            if (owners is null) continue;
+            for (var ownerIndex = 0; ownerIndex < owners.Count; ownerIndex++)
+            {
+                if (_slots.TryGet(owners[ownerIndex]) is { } image && !image.DepthOwner.IsValid && image.GpuOverlaps(address, size) &&
+                    !image.BufferHoldsGpuContents && !image.IsCpuDirty && !image.IsBufferModified)
+                    return true;
             }
         }
         return false;

@@ -525,6 +525,10 @@ public sealed unsafe partial class CachedImage : IDisposable
     // Orders GPU writes between images; bumped whenever an acquire lets the GPU write this image.
     public long GpuWriteSequence { get; private set; }
 
+    internal Action<CachedImage>? PopinGpuWrite;
+    internal GuestSpan PopinReadWatch;
+    internal long PopinPublishedSequence;
+
     // The write sequence of the mip tail block image last copied into this chain's tail mips.
     public long MergedTailSequence;
 
@@ -548,6 +552,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         ContentSequence = GpuWriteSequence;
         _guestPieceHashes = null;
         HeapChanged?.Invoke(this);
+        PopinGpuWrite?.Invoke(this);
     }
 
     // The GPU write the image contents reflect. A copy from a same-layout alias takes the
