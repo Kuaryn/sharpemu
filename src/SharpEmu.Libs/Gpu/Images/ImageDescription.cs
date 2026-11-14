@@ -151,6 +151,10 @@ public struct ImageDescription
 
     public readonly bool IsDepth => DepthFormatRule.AspectTransferFormat(PixelFormat) != Format.Undefined;
 
+    // The guest bytes are a depth plane: one level, laid out as a depth target. A mip chain with a depth format is a
+    // texture that is sampled with a depth comparison (a depth pyramid); its guest bytes keep the texture's layout.
+    public readonly bool HasDepthPlaneLayout => IsDepth && FirstLevel == 0 && Resources.Levels == 1;
+
     public readonly bool IsBlock => GuestPixelFormats.BlockCompressedBytes(GuestFormat) != 0;
 
     public readonly bool IsTiled => TileMode != GuestTileMode.Linear;

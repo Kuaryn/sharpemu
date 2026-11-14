@@ -41,7 +41,7 @@ public sealed partial class GuestImageCache
     {
         if (image.Description.IsDepth)
         {
-            return ImageRole.DepthTarget;
+            return image.Description.HasDepthPlaneLayout ? ImageRole.DepthTarget : ImageRole.Texture;
         }
 
         if (image.Uses.RenderTarget && !image.Description.IsBlock)

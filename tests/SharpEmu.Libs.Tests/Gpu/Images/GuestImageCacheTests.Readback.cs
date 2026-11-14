@@ -5,6 +5,7 @@ using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.ShaderCompiler.Resources;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -400,6 +401,63 @@ public sealed partial class GuestImageCacheTests
 
         Assert.True(harness.Images.Contains(imageIdentifier));
         Assert.True(harness.Image(imageIdentifier).IsGpuModified);
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void ComparisonTextureMipChain_ReadsBackInItsTextureLayout()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = ComparisonChain(address);
+        var layout = request.Description;
+        Assert.Equal(Format.D32Sfloat, layout.PixelFormat);
+        Assert.Equal(ComparisonChainLevels, layout.Resources.Levels);
+        // The linear chain keeps level 0 at its end.
+        Assert.True(layout.MipLayout[0].Offset > layout.MipLayout[1].Offset);
+        var words = ComparisonChainWords(layout.Data.Size, 1);
+        harness.Write(address, Bytes(words));
+        var imageIdentifier = harness.Acquire(ref request);
+        harness.MarkGpuWritten(imageIdentifier);
+
+        Assert.True(harness.Worker.Run(() => harness.Images.TryDownloadForTest(imageIdentifier)));
+        harness.Finish();
+
+        var after = harness.Read(address, (int)layout.Data.Size).Chunk(4).Select(chunk => BitConverter.ToUInt32(chunk)).ToArray();
+        for (var level = 0; level < ComparisonChainLevels; level++)
+        {
+            Assert.Equal(ComparisonChainLevel(layout, words, level), ComparisonChainLevel(layout, after, level));
+        }
+
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void ComparisonTextureMipChain_RefreshesFromItsTextureLayout()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = ComparisonChain(address);
+        var layout = request.Description;
+        harness.Write(address, Bytes(ComparisonChainWords(layout.Data.Size, 1)));
+        var imageIdentifier = harness.Acquire(ref request);
+
+        var words = ComparisonChainWords(layout.Data.Size, 2048);
+        harness.Write(address, Bytes(words));
+        harness.Images.InvalidateMemory(address, layout.Data.Size);
+        // The pass that writes the chain binds it as a storage image: the depth image is refreshed from the guest
+        // bytes and copied into a colour image.
+        var storage = ImageRequestBuilders.Texture(
+            RegisterWords.Texture(address, GuestPixelFormat.Bits32Float, ComparisonChainWidth, ComparisonChainHeight,
+                lastLevel: ComparisonChainLevels - 1, maxMip: ComparisonChainLevels - 1),
+            new ShaderImageShape(false, false, false, true, false, TextureNumericClass.Float)).Request;
+        var storageIdentifier = harness.Acquire(ref storage);
+        Assert.NotEqual(imageIdentifier, storageIdentifier);
+        Assert.Equal(Format.R32Sfloat, harness.Image(storageIdentifier).Backing.Format);
+
+        Assert.Equal(Bytes(ComparisonChainLevel(layout, words, 0)), harness.ReadImageBytes(harness.Image(storageIdentifier)));
         harness.Shutdown();
     }
 
