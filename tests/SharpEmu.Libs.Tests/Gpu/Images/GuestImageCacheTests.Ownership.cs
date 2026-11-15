@@ -620,6 +620,8 @@ public sealed partial class GuestImageCacheTests
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
+        // Write watches only: the default CPU read watch (SHARPEMU_POPIN_FIX) would block the raw reads below.
+        harness.Images.PopinVariant = PopinFixVariant.None;
         var address = harness.MapBacked(0x10000, ReadWrite);
         harness.Write(address + 0x8000, Bytes(0x01020304u));
         harness.Write(address + 0x8010, Bytes(0x11121314u));

@@ -103,7 +103,7 @@ public sealed partial class GuestImageCacheTests
     [Theory]
     [InlineData(0)]
     [InlineData(2)]
-    public void Popin_DepthCopyPublicationIsOptIn(int variantValue)
+    public void Popin_DepthCopyPublicationFollowsTheVariant(int variantValue)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         var variant = (PopinFixVariant)variantValue;
@@ -174,15 +174,33 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // Ghost of Yotei reads its Hi-Z pyramids on the CPU for occlusion culling. Without the default read watch the
+    // CPU saw a pyramid from before a camera cut, and the next frames culled whole hillsides, fences and gates.
+    [Fact]
+    public void Popin_DefaultCacheSynchronizesTheFirstCpuReadOfAGpuWrite()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = Color32(address);
+        harness.Acquire(ref request);
+        harness.Worker.Run(() => Assert.True(harness.Images.TryClearImageFromBuffer(address, 4, 0x3F400000)));
+        Assert.False(harness.Gpu.Pages.Allows(address, FaultKind.Read));
+        Assert.True(harness.ReadFault(address));
+        Assert.Equal(0x3F400000u, harness.ReadUInt32(address));
+        harness.Shutdown();
+    }
+
     [Theory]
-    [InlineData(null, 0)]
-    [InlineData("", 0)]
+    [InlineData(null, 3)]
+    [InlineData("", 3)]
+    [InlineData("1", 3)]
+    [InlineData("typo", 3)]
     [InlineData("0", 0)]
-    [InlineData("1", 0)]
-    [InlineData("typo", 0)]
+    [InlineData("off", 0)]
     [InlineData("image-read", 1)]
     [InlineData("depth-copy", 2)]
     [InlineData("all", 3)]
-    public void Popin_VariantsDefaultOff(string? text, int expected) =>
+    public void Popin_VariantsDefaultOn(string? text, int expected) =>
         Assert.Equal(expected, (int)PopinFix.Parse(text));
 }
