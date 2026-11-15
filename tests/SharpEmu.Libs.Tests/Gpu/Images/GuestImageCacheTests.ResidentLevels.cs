@@ -66,6 +66,51 @@ public sealed partial class GuestImageCacheTests
         Assert.Equal(StreamedLevels - 2, streamed.View.LevelCount);
     }
 
+    // A record worker's lookup changes nothing in the cache, but it resolves the same view as the serial lookup:
+    // a texture that starts at a lower level of a chain is a view of the chain's image from that level. With the
+    // view left at the image's level 0, a mip-chain pass recorded by a worker (Ghost of Yotei's terrain HiZ
+    // downsample) read level 0 for every level.
+    [Fact]
+    public void StreamedTexture_WorkerLookupViewsTheWholeChainFromItsBaseLevel()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var size = StreamedTexture(0x1_0000_0000, 0).Description.Data.Size;
+        var address = harness.MapBacked(size, ReadWrite);
+        var whole = StreamedTexture(address, 0);
+        var wholeIdentifier = harness.Find(ref whole);
+
+        var streamed = StreamedTexture(address, 2);
+        Assert.True(harness.Images.TryFindImageForSlice(ref streamed, false, out var found));
+
+        Assert.Equal(wholeIdentifier, found);
+        Assert.Equal(2u, streamed.View.BaseLevel);
+        Assert.Equal(StreamedLevels - 2, streamed.View.LevelCount);
+    }
+
+    // An image that starts earlier than the worker's request serves it through a later view; one that starts
+    // later lacks requested levels, which only the serial lookup can load.
+    [Fact]
+    public void StreamedTexture_WorkerLookupRebasesItsViewOrLeavesTheReplacementToTheSerialLookup()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var layout = StreamedTexture(0x1_0000_0000, 1).Description;
+        var resident = layout.MipLayout[0].Offset / harness.Granularity * harness.Granularity;
+        var address = harness.MapBackedPrefix(layout.Data.Size, resident);
+        var held = StreamedTexture(address, 2);
+        var heldIdentifier = harness.Find(ref held);
+
+        var coarser = StreamedTexture(address, 3);
+        Assert.True(harness.Images.TryFindImageForSlice(ref coarser, false, out var found));
+        Assert.Equal(heldIdentifier, found);
+        Assert.Equal(1u, coarser.View.BaseLevel);
+
+        var finer = StreamedTexture(address, 1);
+        Assert.False(harness.Images.TryFindImageForSlice(ref finer, false, out _));
+        Assert.True(harness.Images.Contains(heldIdentifier));
+    }
+
     // A texture whose resident image starts later than a new request is replaced by one holding
     // the requested levels; an earlier-starting one serves the later request through a view.
     [Fact]

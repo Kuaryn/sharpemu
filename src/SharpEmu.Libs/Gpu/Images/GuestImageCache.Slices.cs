@@ -119,6 +119,13 @@ public sealed partial class GuestImageCache
         if (!TryReuseLookupForSlice(ref request, exactFormat, out result))
         {
             var candidates = CollectImagesInRange(request.Description.Data.Address, request.Description.Data.Size);
+            // The serial lookup's rule (FindImage): a texture that starts at a lower level of a chain is the whole
+            // chain viewed from that level when the chain's memory is mapped or an image holds its contents.
+            if (request.Description.FirstLevel != 0 && HoldsWholeChain(request, candidates))
+            {
+                request = ImageRequestBuilders.WithWholeMipChain(request);
+            }
+
             foreach (var candidate in candidates)
             {
                 if (HasSameBacking(_slots[candidate].Description, request.Description, exactFormat))
@@ -141,7 +148,11 @@ public sealed partial class GuestImageCache
                 return SliceLookupFailed(SliceLookupFailure.Format, request.Role);
             }
 
-            if (resolved.Description.Resources < request.Description.Resources)
+            // An image without every requested level is replaced by the serial lookup.
+            if (resolved.Description.Resources < request.Description.Resources ||
+                resolved.Description.FirstLevel > request.Description.FirstLevel ||
+                resolved.Description.FirstLevel + resolved.Description.Resources.Levels <
+                request.Description.FirstLevel + request.Description.Resources.Levels)
             {
                 result = ResourceSlotIdentifier.Invalid;
                 return SliceLookupFailed(SliceLookupFailure.Resources, request.Role);
@@ -158,6 +169,11 @@ public sealed partial class GuestImageCache
             if (viewMip >= 0)
             {
                 request.View = request.View with { BaseLevel = (uint)viewMip };
+            }
+            else
+            {
+                // The image starts at an earlier guest level than the request: its view starts that many levels later.
+                request.View = ImageRequestBuilders.RebaseView(request.View, request.Description.FirstLevel - resolved.Description.FirstLevel);
             }
 
             if (viewLayer >= 0)
