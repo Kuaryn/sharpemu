@@ -22,6 +22,15 @@ internal sealed class DispatchChain
     internal static bool SameProgramWrites { get; set; } =
         !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_CHAIN_SAME_PROGRAM_WRITES"), "0", StringComparison.Ordinal);
 
+    // A chain stays open only while the access barrier after its dispatches is still deferred. A guest ordering packet
+    // (CS_PARTIAL_FLUSH, a cache flush or invalidate, ACQUIRE_MEM or RELEASE_MEM with a cache action) requests a global
+    // barrier and promotes it, and so does any command SharpEmu records outside a checked dispatch, which closes the
+    // chain. Without such a packet the PS5 starts a dispatch while the one before it still runs, so a buffer one member
+    // writes and another touches is the guest's own concern, and a barrier of ours only serialises the two. Image
+    // hazards (layout transitions), GDS and members with accesses the chain cannot see keep the barrier.
+    // SHARPEMU_DISPATCH_GUEST_ORDER=0 restores the barrier for buffer overlaps.
+    internal static bool GuestOrder = Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_GUEST_ORDER") != "0";
+
     private readonly List<GuestSpan> _read = new();
     private readonly List<GuestSpan> _written = new();
     private readonly List<GuestSpan> _atomic = new();
@@ -82,6 +91,12 @@ internal sealed class DispatchChain
                 GpuSyncProfile.CountChain(ChainDecision.SameProgramWrites);
                 return false;
             }
+        }
+
+        if (!images && GuestOrder)
+        {
+            GpuSyncProfile.CountChain(ChainDecision.GuestOrdered);
+            return false;
         }
 
         GpuSyncProfile.CountChain(ChainDecision.Overlap);
@@ -297,5 +312,6 @@ internal enum ChainDecision
     Overlap,
     Conservative,
     SameProgramWrites,
+    GuestOrdered,
     Count,
 }

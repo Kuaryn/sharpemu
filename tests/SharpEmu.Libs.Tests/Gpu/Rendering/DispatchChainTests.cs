@@ -19,12 +19,14 @@ public sealed class DispatchChainTests : IDisposable
     private readonly RenderExecutor _executor;
     private readonly FatalScope _fatal = new();
     private readonly bool _sameProgramWrites = DispatchChain.SameProgramWrites;
+    private readonly bool _guestOrder = DispatchChain.GuestOrder;
 
     public DispatchChainTests() => _executor = new RenderExecutor(_host, _pipelines);
 
     public void Dispose()
     {
         DispatchChain.SameProgramWrites = _sameProgramWrites;
+        DispatchChain.GuestOrder = _guestOrder;
         _fatal.Dispose();
     }
 
@@ -49,12 +51,13 @@ public sealed class DispatchChainTests : IDisposable
         _executor.Dispatch(submitId, Banks(), 1, 1, 1, 0x41);
     }
 
-    // SHARPEMU_CHAIN_SAME_PROGRAM_WRITES: dispatches of one program the guest left unordered may write the same span.
+    // SHARPEMU_CHAIN_SAME_PROGRAM_WRITES (with SHARPEMU_DISPATCH_GUEST_ORDER=0): dispatches of one program the guest left unordered may write the same span.
     [Theory]
     [InlineData(true, 1)]
     [InlineData(false, 2)]
     public void SameProgramWritesOverOneSpanShareTheChain(bool sameProgramWrites, int barriers)
     {
+        DispatchChain.GuestOrder = false;
         DispatchChain.SameProgramWrites = sameProgramWrites;
         Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
         Dispatch(2, [Written], [BufferDescriptor(BufferA, 4, 16)]);
@@ -65,6 +68,7 @@ public sealed class DispatchChainTests : IDisposable
     [Fact]
     public void WritesOverOneSpanByTwoProgramsKeepTheBarrier()
     {
+        DispatchChain.GuestOrder = false;
         DispatchChain.SameProgramWrites = true;
         Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
         var other = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x0BAD_C0DE, Buffers = [Written] };
@@ -76,6 +80,7 @@ public sealed class DispatchChainTests : IDisposable
     [Fact]
     public void SameProgramAtomicsOverOneSpanShareTheChain()
     {
+        DispatchChain.GuestOrder = false;
         DispatchChain.SameProgramWrites = true;
         Dispatch(1, [Atomic], [BufferDescriptor(BufferA, 4, 16)]);
         Dispatch(2, [Atomic], [BufferDescriptor(BufferA, 4, 16)]);
@@ -86,6 +91,7 @@ public sealed class DispatchChainTests : IDisposable
     [Fact]
     public void AnAtomicOverAPlainWriteKeepsTheBarrier()
     {
+        DispatchChain.GuestOrder = false;
         DispatchChain.SameProgramWrites = true;
         Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
         Dispatch(2, [Atomic], [BufferDescriptor(BufferA, 4, 16)]);
@@ -96,6 +102,7 @@ public sealed class DispatchChainTests : IDisposable
     [Fact]
     public void APlainReadOfAnAtomicSpanKeepsTheBarrier()
     {
+        DispatchChain.GuestOrder = false;
         DispatchChain.SameProgramWrites = true;
         Dispatch(1, [Atomic], [BufferDescriptor(BufferA, 4, 16)]);
         Dispatch(2, [Read], [BufferDescriptor(BufferA + 0x20, 4, 4)]);
@@ -106,6 +113,7 @@ public sealed class DispatchChainTests : IDisposable
     [Fact]
     public void SameProgramWritersShareTheChainUntilAReaderOfTheirBytes()
     {
+        DispatchChain.GuestOrder = false;
         DispatchChain.SameProgramWrites = true;
         Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
         Dispatch(2, [Written], [BufferDescriptor(BufferA, 4, 16)]);
@@ -118,6 +126,7 @@ public sealed class DispatchChainTests : IDisposable
     [Fact]
     public void APromotionBetweenSameProgramWritersStartsANewChain()
     {
+        DispatchChain.GuestOrder = false;
         DispatchChain.SameProgramWrites = true;
         Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
         _host.Promotions++;
@@ -129,6 +138,7 @@ public sealed class DispatchChainTests : IDisposable
     [Fact]
     public void ALongSameProgramRunOverOneSpanKeepsOneBarrierAndShortLists()
     {
+        DispatchChain.GuestOrder = false;
         DispatchChain.SameProgramWrites = true;
         var chain = new DispatchChain();
         var stage = Stage(Program(ShaderStageKind.Compute, buffers: [Written]), [BufferDescriptor(BufferA, 4, 16)]);
@@ -208,23 +218,58 @@ public sealed class DispatchChainTests : IDisposable
         Assert.True(window >= 0 && _host.Calls.IndexOf("dispatch 1 1 1") > window && _host.Calls.IndexOf("checked_end") > _host.Calls.IndexOf("dispatch 1 1 1"));
     }
 
+    private static void WithGuestOrder(bool guestOrder, Action body)
+    {
+        var previous = DispatchChain.GuestOrder;
+        DispatchChain.GuestOrder = guestOrder;
+        try
+        {
+            body();
+        }
+        finally
+        {
+            DispatchChain.GuestOrder = previous;
+        }
+    }
+
     [Fact]
-    public void AReadOfAChainWriteTakesTheHazardBarrier()
+    public void AReadOfAChainWriteTheGuestLeftUnorderedSharesOneHazardBarrier() => WithGuestOrder(true, () =>
+    {
+        Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+        Dispatch(2, [Read], [BufferDescriptor(BufferA + 0x20, 4, 4)]);
+        Dispatch(3, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+
+        Assert.Equal(1, HazardBarriers);
+        Assert.Equal(3, _host.Calls.Count(call => call == "defer_access_barrier"));
+    });
+
+    [Fact]
+    public void AGuestFlushBetweenOverlappingDispatchesKeepsTheHazardBarrier() => WithGuestOrder(true, () =>
+    {
+        Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+        _host.Promotions++;
+        Dispatch(2, [Read, Written], [BufferDescriptor(BufferA + 0x20, 4, 4), BufferDescriptor(BufferB, 4, 4)]);
+
+        Assert.Equal(2, HazardBarriers);
+    });
+
+    [Fact]
+    public void WithoutGuestOrderAReadOfAChainWriteTakesTheHazardBarrier() => WithGuestOrder(false, () =>
     {
         Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
         Dispatch(2, [Read], [BufferDescriptor(BufferA + 0x20, 4, 4)]);
 
         Assert.Equal(2, HazardBarriers);
-    }
+    });
 
     [Fact]
-    public void AWriteOverAChainReadTakesTheHazardBarrier()
+    public void WithoutGuestOrderAWriteOverAChainReadTakesTheHazardBarrier() => WithGuestOrder(false, () =>
     {
         Dispatch(1, [Read, Written], [BufferDescriptor(BufferA, 4, 16), BufferDescriptor(BufferB, 4, 16)]);
         Dispatch(2, [Written], [BufferDescriptor(BufferA + 0x10, 4, 4)]);
 
         Assert.Equal(2, HazardBarriers);
-    }
+    });
 
     [Fact]
     public void APromotionOutsideTheChainStartsANewOne()
