@@ -34,8 +34,18 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
         MaxMemoryAllocationCount = properties.Limits.MaxMemoryAllocationCount;
         MaxComputeWorkGroupCount = (properties.Limits.MaxComputeWorkGroupCount[0], properties.Limits.MaxComputeWorkGroupCount[1], properties.Limits.MaxComputeWorkGroupCount[2]);
         Slabs = new GpuMemorySlabs(this);
+        for (uint heap = 0; heap < MemoryHeapCount; heap++)
+        {
+            if (IsDeviceLocalHeap(heap))
+            {
+                LargestDeviceLocalHeap = Math.Max(LargestDeviceLocalHeap, GetMemoryHeapSize(heap));
+            }
+        }
+
         MappedDeviceLocalBudget = PlanMappedDeviceLocalBudget();
     }
+
+    public ulong LargestDeviceLocalHeap { get; }
 
     private const ulong MiB = 1024 * 1024;
     private const ulong ResizableBarHeapBytes = 2048 * MiB;
@@ -77,15 +87,7 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
     private ulong PlanMappedDeviceLocalBudget()
     {
         var mappedTypes = GpuBuffer.RankMemoryTypes(this, uint.MaxValue, GpuBufferUsage.MappedDeviceLocal).ToArray();
-        var largestDeviceLocalHeap = 0UL;
-        for (uint heap = 0; heap < MemoryHeapCount; heap++)
-        {
-            if (IsDeviceLocalHeap(heap))
-            {
-                largestDeviceLocalHeap = Math.Max(largestDeviceLocalHeap, GetMemoryHeapSize(heap));
-            }
-        }
-
+        var largestDeviceLocalHeap = LargestDeviceLocalHeap;
         if (mappedTypes.Length == 0)
         {
             NoteMappedDeviceLocalBudget(FormattableString.Invariant($"Mapped device-local buffers are unavailable: no memory type is both device-local and host-visible (largest device-local heap {largestDeviceLocalHeap / MiB} MiB)"));

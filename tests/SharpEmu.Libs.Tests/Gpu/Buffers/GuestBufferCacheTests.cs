@@ -23,6 +23,21 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
 {
     private const ulong Page = GuestBufferCache.CachingPageSize;
 
+    // The staging and device rings keep their sizes on 16 GiB cards and shrink with smaller ones; staging never drops
+    // below the 256 MiB an image upload may need whole.
+    [Theory]
+    [InlineData(4096, 256, 64)]
+    [InlineData(7948, 256, 64)]
+    [InlineData(10240, 320, 80)]
+    [InlineData(16384, 512, 128)]
+    [InlineData(24576, 512, 128)]
+    public void RingsScaleWithTheDeviceLocalHeap(ulong heapMiB, ulong stagingMiB, ulong deviceRingMiB)
+    {
+        const ulong MiB = 1024 * 1024;
+        Assert.Equal(stagingMiB * MiB, GuestBufferCache.StagingRingBytes(heapMiB * MiB));
+        Assert.Equal(deviceRingMiB * MiB, GuestBufferCache.DeviceRingBytes(heapMiB * MiB));
+    }
+
     [Fact]
     public void DownloadRingAcceptsFiftyMiBReservation()
     {
@@ -83,14 +98,15 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         using var harness = new CacheHarness(_vulkan);
         using var fatal = new FatalScope();
         var address = harness.MapBacked(0x10000, ReadWrite);
-        const ulong size = 512UL * 1024 * 1024 + 1;
+        var capacity = GuestBufferCache.StagingRingBytes(_vulkan.DeviceInfo.LargestDeviceLocalHeap);
+        var size = capacity + 1;
         harness.Worker.Run(() =>
         {
             var failure = Assert.Throws<SchedulerFatalException>(() =>
                 harness.Cache.ObtainBufferForImage(address, size));
             Assert.Contains("Cannot reserve image staging space", failure.Message);
             Assert.Contains($"address=0x{address:X16} size=0x{size:X16}", failure.Message);
-            Assert.Contains("capacity=0x0000000020000000", failure.Message);
+            Assert.Contains($"capacity=0x{capacity:X16}", failure.Message);
             Assert.DoesNotContain("Could not read", failure.Message);
         });
     }

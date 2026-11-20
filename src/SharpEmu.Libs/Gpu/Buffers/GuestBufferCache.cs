@@ -108,13 +108,13 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             : new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, BdaPageTableSize);
         _tracker = new GuestPageTracker(pages);
         _managedWrites = pages.ManagedWrites;
-        _staging = new GpuRingBuffer(device, scheduler, GpuBufferUsage.Upload, 512 * MiB);
+        _staging = new GpuRingBuffer(device, scheduler, GpuBufferUsage.Upload, StagingRingBytes(device.LargestDeviceLocalHeap));
         // Up to three helper threads copy a large sweep's guest bytes with the render thread, and a large upload's.
         _sweepCopy = new ParallelGuestCopy(guest, Math.Clamp(Environment.ProcessorCount - 1, 0, 3));
         _uploader = new GuestBufferUploader(device, scheduler, guest, _staging, _sweepCopy);
         _stream = new GpuRingBuffer(device, scheduler, GpuMemoryPlacement.StreamRing, 64 * MiB, GpuBuffer.AddressedFlags);
         _download = new GpuRingBuffer(device, scheduler, GpuBufferUsage.Download, 64 * MiB);
-        _deviceRing = new GpuRingBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 128 * MiB);
+        _deviceRing = new GpuRingBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, DeviceRingBytes(device.LargestDeviceLocalHeap));
         StreamOffsetAlignment = device.MinUniformBufferOffsetAlignment;
         MappedBudget = RenderDocCapture.IsAvailable ? 0 : device.MappedDeviceLocalBudget;
         AllocatesMappedBuffers = device.ResizableBar && MappedBudget != 0;
@@ -126,6 +126,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.Fatal("The null buffer occupies the wrong slot.");
         }
     }
+
+    // The upload staging ring (host memory) and the device ring scale with the device's memory: their full 512 / 128 MiB
+    // from 16 GiB, half on an 8 GiB card. The staging ring must hold the largest image upload whole, hence its floor.
+    internal static ulong StagingRingBytes(ulong deviceLocalHeap) => Math.Clamp(deviceLocalHeap / 32, 256 * MiB, 512 * MiB);
+
+    internal static ulong DeviceRingBytes(ulong deviceLocalHeap) => Math.Clamp(deviceLocalHeap / 128, 64 * MiB, 128 * MiB);
 
     public IGuestImageCache? ImageCache { get; set; }
 
