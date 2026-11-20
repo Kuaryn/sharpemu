@@ -9,21 +9,15 @@ public static partial class Gen5SpirvTranslator
     // pair, both halves in one subgroup) instead of the emulated lowering (one host subgroup per half). A one-wave
     // workgroup paired runs on a single subgroup that executes both halves in turn, while emulated its halves run as two
     // subgroups side by side; with more than one wave the paired lowering is faster, because the emulated waves meet at
-    // rendezvous counters. Ghost of Yotei 02.002 on an RTX 3080: one-wave kernels ran 23% and 34% faster emulated,
-    // 512- and 1024-thread workgroups 17% and 80% slower. Unset (or =1) pairs every workgroup, =small pairs only
-    // workgroups of more than one wave, =0 none. The one-wave split is opt-in because it has been measured on one title.
-    public static bool PairsWave64Lanes(string? mode, ulong workgroupThreads) => mode switch
-    {
-        "0" => false,
-        "small" => workgroupThreads > 64,
-        _ => true,
-    };
+    // rendezvous counters. Measured per kernel on an RTX 3080 (GPU timestamps per pipeline), Ghost of Yotei's one-wave
+    // kernels ran 0.48-0.82x the paired time (single-workgroup kernels gain most: one subgroup no longer does the work
+    // of two in turn), other one-wave kernels 0.86-1.28x, and a heavy tiled light loop 0.35 instead of 0.41 ms;
+    // 512- and 1024-thread workgroups were 17% and 80% slower emulated.
+    public static bool PairsWave64Lanes(ulong workgroupThreads) => workgroupThreads > 64;
 
     private sealed partial class CompilationContext
     {
         private const uint PairedHalfLaneCount = 32;
-
-        private static readonly string? PairedWave64Mode = Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PAIRED");
 
         private readonly bool _pairedLanes;
         private int _laneHalf;

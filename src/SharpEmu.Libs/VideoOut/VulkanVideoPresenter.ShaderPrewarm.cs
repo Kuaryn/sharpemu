@@ -437,7 +437,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 _maxComputeWorkgroupSubgroups,
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_HALF_MASKS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_LANE_LOCAL"),
-                Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PAIRED"),
                 Environment.GetEnvironmentVariable("SHARPEMU_SHADER_MAX_STEPS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_STRUCTURED_CF"),
                 Environment.GetEnvironmentVariable("SHARPEMU_STRUCTURED_FORWARD_BLOCKS"),

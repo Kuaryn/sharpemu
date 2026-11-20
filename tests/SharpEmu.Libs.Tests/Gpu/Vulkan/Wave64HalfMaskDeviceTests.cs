@@ -75,7 +75,7 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
         if (HostSubgroup32 && laneLocal is { } oneLanePerInvocation)
         {
             var halfWavesEnabled = Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_LANE_LOCAL") != "0";
-            var paired = Gen5SpirvTranslator.PairsWave64Lanes(Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PAIRED"), threads);
+            var paired = Gen5SpirvTranslator.PairsWave64Lanes(threads);
             Assert.Equal((oneLanePerInvocation && halfWavesEnabled) || !paired ? sizeX : (threads + 63) / 64 * 32, LocalSizeX(shader.Spirv));
         }
 
