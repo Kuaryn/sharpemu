@@ -183,6 +183,43 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
     // Tests: memory types whose allocations fail as when their heap is exhausted.
     internal Func<uint, bool>? SimulateExhaustedMemoryType { get; set; }
 
+    // VK_EXT_memory_budget is enabled: the OS budget of each heap for this process can be read.
+    public bool MemoryBudgetSupported { get; init; }
+
+    // Heap -> (usage, budget) bytes; tests replace the VK_EXT_memory_budget query.
+    internal Func<uint, (ulong Usage, ulong Budget)>? ReadHeapBudget { get; set; }
+
+    // An allocation that would take a device-local heap past the OS budget, less 1/32 of the heap for the driver's own
+    // allocations. Past the budget the OS moves allocations of the process to system memory itself, whichever they are
+    // (render targets included), and pages them back as they are used.
+    public bool ExceedsBudget(uint memoryType, ulong size)
+    {
+        var heap = GetMemoryHeapIndex(memoryType);
+        if (!IsDeviceLocalHeap(heap) || (ReadHeapBudget is null && !MemoryBudgetSupported))
+        {
+            return false;
+        }
+
+        var (usage, budget) = ReadHeapBudget?.Invoke(heap) ?? QueryHeapBudget(heap);
+        var exceeds = usage + size + GetMemoryHeapSize(heap) / 32 > budget;
+        if (exceeds && Interlocked.Exchange(ref _loggedBudgetReached, 1) == 0)
+        {
+            Log.Info(FormattableString.Invariant($"Device heap {heap} reached its budget ({usage / MiB} of {budget / MiB} MiB used): new compressed textures go to system memory"));
+        }
+
+        return exceeds;
+    }
+
+    private int _loggedBudgetReached;
+
+    private (ulong Usage, ulong Budget) QueryHeapBudget(uint heap)
+    {
+        var budget = new PhysicalDeviceMemoryBudgetPropertiesEXT { SType = StructureType.PhysicalDeviceMemoryBudgetPropertiesExt };
+        var properties = new PhysicalDeviceMemoryProperties2 { SType = StructureType.PhysicalDeviceMemoryProperties2, PNext = &budget };
+        Vk.GetPhysicalDeviceMemoryProperties2(PhysicalDevice, &properties);
+        return (budget.HeapUsage[(int)heap], budget.HeapBudget[(int)heap]);
+    }
+
     // Every device-memory allocation goes through here so the live count stays exact.
     public Result AllocateMemory(in MemoryAllocateInfo info, out DeviceMemory memory)
     {

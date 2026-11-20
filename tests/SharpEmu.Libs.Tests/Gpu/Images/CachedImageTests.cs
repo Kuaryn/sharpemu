@@ -77,6 +77,40 @@ public sealed unsafe class CachedImageTests : IClassFixture<HeadlessVulkanFixtur
         }
     }
 
+    // Past the device heap's OS budget (VK_EXT_memory_budget) a block-compressed texture goes straight to an allowed
+    // system-memory type; other images stay device-local, as does a texture within the budget.
+    [Fact]
+    public void DeviceHeapPastItsBudget_PlacesCompressedTexturesInSystemMemory()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        var device = harness.Device;
+        var attempted = new List<uint>();
+        var texture = Color2D(64, 64) with { GuestFormat = GuestPixelFormat.Bc1UNorm, PixelFormat = Format.BC1RgbaUnormBlock, BytesPerBlock = 8 };
+        bool PlacedDeviceLocal() => device.IsDeviceLocalHeap(device.GetMemoryHeapIndex(Assert.Single(attempted)));
+        try
+        {
+            device.SimulateExhaustedMemoryType = index => { attempted.Add(index); return false; };
+            device.ReadHeapBudget = heap => (device.GetMemoryHeapSize(heap), device.GetMemoryHeapSize(heap));
+            Assert.True(harness.CreateImage(texture).Backing.Exists);
+            Assert.False(PlacedDeviceLocal());
+
+            attempted.Clear();
+            harness.CreateImage(Color2D(16, 16));
+            Assert.True(PlacedDeviceLocal());
+
+            attempted.Clear();
+            device.ReadHeapBudget = static _ => (0, ulong.MaxValue);
+            harness.CreateImage(texture);
+            Assert.True(PlacedDeviceLocal());
+        }
+        finally
+        {
+            device.SimulateExhaustedMemoryType = null;
+            device.ReadHeapBudget = null;
+        }
+    }
+
     [Fact]
     public void CalculateRowsPerCopy_LimitsRowsToTheStagingCapacity()
     {

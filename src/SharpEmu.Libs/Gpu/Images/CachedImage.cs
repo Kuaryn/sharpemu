@@ -198,6 +198,17 @@ public sealed unsafe partial class CachedImage : IDisposable
         };
         var allocated = Result.ErrorOutOfDeviceMemory;
         var allocationAttempted = false;
+        // Past the device heap's budget a block-compressed texture goes to system memory: the guest uploads it and
+        // shaders only sample it, while render targets, storage images and buffers would cross the bus on every pass
+        // (and a slow enough frame is a GPU timeout).
+        var spillsPastBudget = false;
+        var compressed = GuestPixelFormats.BlockCompressedBytes(Description.GuestFormat) != 0;
+        for (uint index = 0; index < device.MemoryTypeCount && compressed; index++)
+        {
+            spillsPastBudget |= (requirements.MemoryTypeBits & (1u << (int)index)) != 0 &&
+                (device.GetMemoryTypeFlags(index) & MemoryPropertyFlags.DeviceLocalBit) == 0;
+        }
+
         // Device-local memory first. When it is exhausted, any other type the image allows: system memory the device reads
         // over the bus is slow but keeps the run going, as GpuBuffer.RankMemoryTypes does for buffers.
         for (var deviceLocalPass = 1; deviceLocalPass >= 0 && allocated != Result.Success; deviceLocalPass--)
@@ -206,6 +217,12 @@ public sealed unsafe partial class CachedImage : IDisposable
             {
                 var deviceLocal = (device.GetMemoryTypeFlags(index) & MemoryPropertyFlags.DeviceLocalBit) != 0;
                 if ((requirements.MemoryTypeBits & (1u << (int)index)) == 0 || deviceLocal != (deviceLocalPass == 1))
+                {
+                    continue;
+                }
+
+                // As when the heap is exhausted.
+                if (deviceLocal && spillsPastBudget && device.ExceedsBudget(index, requirements.Size))
                 {
                     continue;
                 }

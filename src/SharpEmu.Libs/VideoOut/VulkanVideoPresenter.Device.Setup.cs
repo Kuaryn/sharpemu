@@ -1243,6 +1243,9 @@ internal static unsafe partial class VulkanVideoPresenter
             var pipelineLibraryExtension = (byte*)SilkMarshal.StringToPtr(PipelineLibraryExtensionName);
             var graphicsPipelineLibraryExtension = (byte*)SilkMarshal.StringToPtr(GraphicsPipelineLibraryExtensionName);
             var deviceFaultExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_device_fault");
+            var memoryBudgetExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_memory_budget");
+            // Device memory is placed within the heap budgets the OS gives the process (GpuDeviceInfo.ExceedsBudget).
+            var supportsMemoryBudget = IsDeviceExtensionAvailable("VK_EXT_memory_budget");
             try
             {
                 var extensions = stackalloc byte*[24];
@@ -1523,6 +1526,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                 }
 
+                if (supportsMemoryBudget)
+                {
+                    extensions[extensionCount++] = memoryBudgetExtension;
+                }
+
                 vulkan13Features = new PhysicalDeviceVulkan13Features
                 {
                     SType = StructureType.PhysicalDeviceVulkan13Features,
@@ -1582,6 +1590,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SilkMarshal.Free((nint)pipelineLibraryExtension);
                 SilkMarshal.Free((nint)graphicsPipelineLibraryExtension);
                 SilkMarshal.Free((nint)deviceFaultExtension);
+                SilkMarshal.Free((nint)memoryBudgetExtension);
                 SilkMarshal.Free((nint)robustness2Extension);
                 SilkMarshal.Free((nint)portabilitySubsetExtension);
                 SilkMarshal.Free((nint)colorWriteEnableExtension);
@@ -1594,7 +1603,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _vk.GetDeviceQueue(_device, _queueFamilyIndex, 0, out _queue);
-            _deviceInfo = new GpuDeviceInfo(_vk, _physicalDevice, _device) { ImageViewMinLodSupported = _supportsImageViewMinLod };
+            _deviceInfo = new GpuDeviceInfo(_vk, _physicalDevice, _device)
+            {
+                ImageViewMinLodSupported = _supportsImageViewMinLod,
+                MemoryBudgetSupported = supportsMemoryBudget,
+            };
             if (_readbackQueueFamilyIndex is { } readbackQueueFamily)
             {
                 _vk.GetDeviceQueue(_device, readbackQueueFamily, 0, out _readbackQueue);
