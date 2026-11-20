@@ -324,6 +324,46 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
         harness.AssertNoValidationMessages();
     }
 
+    [Theory]
+    [InlineData(2048, 64, 128)]
+    [InlineData(7948, 248, 496)]
+    [InlineData(12091, 377, 755)]
+    [InlineData(16384, 512, 1024)]
+    [InlineData(24576, 512, 1536)]
+    public void ScratchBoundsScaleWithTheDeviceLocalHeap(ulong heapMiB, ulong poolMiB, ulong inFlightMiB)
+    {
+        const ulong MiB = 1024 * 1024;
+        Assert.Equal(poolMiB, GpuTiler.ScratchPoolBytes(heapMiB * MiB) / MiB);
+        Assert.Equal(inFlightMiB, GpuTiler.ScratchInFlightBytes(heapMiB * MiB) / MiB);
+    }
+
+    [Fact]
+    // A world load records hundreds of tiled uploads within a few ticks. Past the in-flight bound a new
+    // scratch waits for the oldest submitted one and takes its place instead of allocating more memory.
+    public void Scratches_PastTheInFlightBound_WaitForTheirEarlierTicks()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        harness.Tiler.ScratchPoolBudget = 0;
+        harness.Tiler.ScratchInFlightLimit = 2 * 64 * 1024;
+        var baseline = harness.Device.LiveAllocations;
+        var peak = 0;
+        harness.Run(() =>
+        {
+            for (var round = 0; round < 6; round++)
+            {
+                Assert.Equal(64UL, harness.Tiler.GetScratchBuffer(64).Size);
+                peak = Math.Max(peak, harness.Device.LiveAllocations - baseline);
+                harness.Scheduler.Flush();
+            }
+
+            harness.Scheduler.Finish();
+        });
+
+        Assert.Equal(2, peak);
+        harness.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void TileAndDetile_PreserveRetainedStreamDataWhenTheRingIsFull()
     {

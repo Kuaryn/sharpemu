@@ -97,6 +97,8 @@ public sealed unsafe class GpuTiler : IDisposable
         _device = device;
         _scheduler = scheduler;
         _stream = stream;
+        ScratchPoolBudget = ScratchPoolBytes(device.LargestDeviceLocalHeap);
+        ScratchInFlightLimit = ScratchInFlightBytes(device.LargestDeviceLocalHeap);
         var vk = device.Vk;
         var bindings = stackalloc DescriptorSetLayoutBinding[3];
         for (uint index = 0; index < 2; index++)
@@ -158,8 +160,15 @@ public sealed unsafe class GpuTiler : IDisposable
                 }
             }
 
+            foreach (var (_, _, buffer) in _scratchInFlight)
+            {
+                buffer.Dispose();
+            }
+
             _scratchPool.Clear();
+            _scratchInFlight.Clear();
             _scratchPooledBytes = 0;
+            _scratchInFlightBytes = 0;
         }
 
         vk.DestroyPipelineLayout(_device.Device, _pipelineLayout, null);
@@ -188,14 +197,30 @@ public sealed unsafe class GpuTiler : IDisposable
 
     // Image uploads and downloads that tile or swap need a scratch every time, several
     // per frame; creating and allocating a Vulkan buffer each time cost ~4 ms per frame.
-    // Scratches are pooled by power-of-two capacity and return to the pool when their tick
-    // completes, so the GPU is done with them before anyone else records into them.
+    // Scratches are pooled by power-of-two capacity and return to the pool once their tick
+    // has completed, so the GPU is done with them before anyone else records into them.
+    // The pool and the scratches in flight are bounded by the device's memory: a world load
+    // uploads hundreds of tiled images within a few ticks, and their scratches alone took
+    // 1.4 GiB of an 8 GiB card. Past the in-flight bound the oldest submitted scratches' work is
+    // waited for, as a full ring waits for its earlier ticks. The current tick is never submitted
+    // here: a caller may hold ring bytes or another scratch of it that its later commands read.
     private const int ScratchMinimumShift = 16;
     private const int ScratchBuffersPerSize = 8;
-    private const ulong ScratchPoolBudget = 512UL << 20;
     private readonly object _scratchGate = new();
     private readonly Dictionary<int, Stack<GpuBuffer>> _scratchPool = new();
+    private readonly Queue<(ulong Tick, int Shift, GpuBuffer Buffer)> _scratchInFlight = new();
     private ulong _scratchPooledBytes;
+    private ulong _scratchInFlightBytes;
+
+    // Idle scratch kept for reuse: 512 MiB from a 16 GiB device-local heap, 1/32 of a smaller one.
+    internal static ulong ScratchPoolBytes(ulong deviceLocalHeap) => Math.Clamp(deviceLocalHeap / 32, 64UL << 20, 512UL << 20);
+
+    // Scratch in use by submitted or recording work before new ones wait for it: 1/16 of the heap.
+    internal static ulong ScratchInFlightBytes(ulong deviceLocalHeap) => Math.Max(deviceLocalHeap / 16, 128UL << 20);
+
+    internal ulong ScratchPoolBudget { get; set; }
+
+    internal ulong ScratchInFlightLimit { get; set; }
 
     // The scratch stays alive through the current tick; the caller sees exactly `size` bytes.
     private TilerBufferSpan AllocateScratch(ulong size)
@@ -206,45 +231,85 @@ public sealed unsafe class GpuTiler : IDisposable
         }
 
         var shift = Math.Max(ScratchMinimumShift, 64 - BitOperations.LeadingZeroCount(size - 1));
-        GpuBuffer? buffer = null;
-        lock (_scratchGate)
+        var capacity = shift >= 63 ? size : 1UL << shift;
+        var buffer = TakeScratch(shift);
+        while (buffer is null && _scratchInFlightBytes + capacity > ScratchInFlightLimit &&
+               TryPeekOldestScratchTick(out var tick) && tick < _scheduler.CurrentTick)
         {
-            if (_scratchPool.TryGetValue(shift, out var pooled) && pooled.TryPop(out var reused))
-            {
-                buffer = reused;
-                _scratchPooledBytes -= buffer.Size;
-            }
+            _scheduler.Wait(tick);
+            buffer = TakeScratch(shift);
         }
 
         buffer ??= new GpuBuffer(_device, _scheduler, GpuBufferUsage.DeviceLocal, 0,
-            BufferUsageFlags.StorageBufferBit | BufferUsageFlags.TransferSrcBit | BufferUsageFlags.TransferDstBit,
-            shift >= 63 ? size : 1UL << shift);
-        _scheduler.QueueCompletionAction(() => ReturnScratch(shift, buffer));
+            BufferUsageFlags.StorageBufferBit | BufferUsageFlags.TransferSrcBit | BufferUsageFlags.TransferDstBit, capacity);
+        lock (_scratchGate)
+        {
+            _scratchInFlight.Enqueue((_scheduler.CurrentTick, shift, buffer));
+            _scratchInFlightBytes += buffer.Size;
+        }
+
+        _scheduler.QueueCompletionAction(ReturnCompletedScratchesNow);
         return new TilerBufferSpan(buffer.Handle, 0, size);
     }
 
-    private void ReturnScratch(int shift, GpuBuffer buffer)
+    private GpuBuffer? TakeScratch(int shift)
     {
         lock (_scratchGate)
         {
-            if (!_scratchDisposed && _scratchPooledBytes + buffer.Size <= ScratchPoolBudget)
+            ReturnCompletedScratches();
+            if (_scratchPool.TryGetValue(shift, out var pooled) && pooled.TryPop(out var reused))
             {
-                if (!_scratchPool.TryGetValue(shift, out var pooled))
+                _scratchPooledBytes -= reused.Size;
+                return reused;
+            }
+
+            return null;
+        }
+    }
+
+    private bool TryPeekOldestScratchTick(out ulong tick)
+    {
+        lock (_scratchGate)
+        {
+            var found = _scratchInFlight.TryPeek(out var oldest);
+            tick = oldest.Tick;
+            return found;
+        }
+    }
+
+    private void ReturnCompletedScratchesNow()
+    {
+        lock (_scratchGate)
+        {
+            ReturnCompletedScratches();
+        }
+    }
+
+    // Under _scratchGate: scratches whose tick completed go to the pool, or are freed past its bound.
+    private void ReturnCompletedScratches()
+    {
+        while (_scratchInFlight.TryPeek(out var oldest) && _scheduler.IsTickComplete(oldest.Tick))
+        {
+            _scratchInFlight.Dequeue();
+            _scratchInFlightBytes -= oldest.Buffer.Size;
+            if (!_scratchDisposed && _scratchPooledBytes + oldest.Buffer.Size <= ScratchPoolBudget)
+            {
+                if (!_scratchPool.TryGetValue(oldest.Shift, out var pooled))
                 {
                     pooled = new Stack<GpuBuffer>();
-                    _scratchPool[shift] = pooled;
+                    _scratchPool[oldest.Shift] = pooled;
                 }
 
                 if (pooled.Count < ScratchBuffersPerSize)
                 {
-                    pooled.Push(buffer);
-                    _scratchPooledBytes += buffer.Size;
-                    return;
+                    pooled.Push(oldest.Buffer);
+                    _scratchPooledBytes += oldest.Buffer.Size;
+                    continue;
                 }
             }
-        }
 
-        buffer.Dispose();
+            oldest.Buffer.Dispose();
+        }
     }
 
     private bool _scratchDisposed;
