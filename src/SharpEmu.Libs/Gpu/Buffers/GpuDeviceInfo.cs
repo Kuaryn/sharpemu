@@ -120,6 +120,9 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
     // created when a second queue family (the async readback queue) reads them.
     public uint[]? SharedQueueFamilies { get; set; }
 
+    // A second queue of the main family for sparse binds (SparseGpuBuffer.IsSupported); null without sparse residency.
+    public Queue? SparseBindQueue { get; set; }
+
     public PhysicalDevice PhysicalDevice { get; }
 
     public Device Device { get; }

@@ -818,13 +818,16 @@ internal static unsafe partial class VulkanVideoPresenter
         private void CreateDevice()
         {
             var priority = 1.0f;
+            var mainPriorities = stackalloc float[2] { 1.0f, 1.0f };
+            // The device-address page table is sparse where possible (SparseGpuBuffer): binds go to a second main-family queue.
+            var sparseTable = Gpu.Buffers.SparseGpuBuffer.IsSupported(_vk, _physicalDevice, _queueFamilyIndex);
             var queueInfos = stackalloc DeviceQueueCreateInfo[2];
             queueInfos[0] = new DeviceQueueCreateInfo
             {
                 SType = StructureType.DeviceQueueCreateInfo,
                 QueueFamilyIndex = _queueFamilyIndex,
-                QueueCount = 1,
-                PQueuePriorities = &priority,
+                QueueCount = sparseTable ? 2u : 1u,
+                PQueuePriorities = mainPriorities,
             };
             var queueInfoCount = 1u;
             _readbackQueueFamilyIndex = SelectReadbackQueueFamily();
@@ -878,6 +881,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 SampleRateShading = supportedFeatures.SampleRateShading,
                 SamplerAnisotropy = supportedFeatures.SamplerAnisotropy,
                 DrawIndirectFirstInstance = supportedFeatures.DrawIndirectFirstInstance,
+                SparseBinding = sparseTable,
+                SparseResidencyBuffer = sparseTable,
             };
 
             if (!supportedFeatures.SampleRateShading)
@@ -1596,6 +1601,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 _deviceInfo.SharedQueueFamilies = [_queueFamilyIndex, readbackQueueFamily];
                 Console.Error.WriteLine($"[LOADER][INFO] Vulkan async readback queue: family={readbackQueueFamily} (main family={_queueFamilyIndex})");
             }
+            if (sparseTable)
+            {
+                _vk.GetDeviceQueue(_device, _queueFamilyIndex, 1, out var sparseQueue);
+                _deviceInfo.SparseBindQueue = sparseQueue;
+            }
+            Console.Error.WriteLine($"[LOADER][INFO] Device-address page table: {(sparseTable ? "sparse" : "dense")}");
             CreateScheduler();
             CreateBufferCache();
             CreateImageCache();

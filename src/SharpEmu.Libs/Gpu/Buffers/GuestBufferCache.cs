@@ -102,7 +102,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _guest = guest;
         _faults = new BdaFaultProcessor(device, scheduler, this, CachingPageBits, CachingPageCount);
         _gds = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, GdsBufferSize);
-        _bdaPageTable = new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, BdaPageTableSize);
+        // Sparse where the device allows it: memory only under the entries of guest windows that hold buffers.
+        _bdaPageTable = device.SparseBindQueue is { } bindQueue
+            ? new SparseGpuBuffer(device, scheduler, bindQueue, GpuBuffer.AllFlags, BdaPageTableSize)
+            : new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, BdaPageTableSize);
         _tracker = new GuestPageTracker(pages);
         _managedWrites = pages.ManagedWrites;
         _staging = new GpuRingBuffer(device, scheduler, GpuBufferUsage.Upload, 512 * MiB);
@@ -2696,6 +2699,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 addresses[page] = buffer.DeviceAddress + (page << CachingPageBits);
             }
 
+            (_bdaPageTable as SparseGpuBuffer)?.EnsureResident(first * sizeof(ulong), sizePages * sizeof(ulong));
             WriteDataBuffer(_bdaPageTable, first * sizeof(ulong), MemoryMarshal.AsBytes<ulong>(addresses));
         }
         else

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
@@ -57,6 +58,29 @@ public sealed class GuestBufferBdaRegistrationTests : IClassFixture<HeadlessVulk
         });
 
         Assert.Equal(expected, harness.ReadBack(buffer, buffer.Offset(address), size));
+        harness.Shutdown();
+    }
+
+    // The 512 MiB page table gets memory only under the entries of registered buffers (where the device has sparse
+    // residency): their entries read back, an entry far from any buffer reads zero.
+    [Fact]
+    public void PageTableHoldsMemoryOnlyUnderRegisteredEntries()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        if (_vulkan.DeviceInfo.SparseBindQueue is null && !GatePrerequisites.DeviceRequired) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong size = 0x10000;
+        var address = harness.MapBacked(size, ReadWrite);
+        var owner = harness.Worker.Run(() => harness.Cache.GetBuffer(harness.Cache.FindBuffer(address, size)));
+        Assert.True(PageOwnerTable.TryGetPageRange(owner.CpuAddress, owner.Size, out var first, out var lastExclusive));
+        var table = harness.Cache.BdaPageTableBuffer;
+
+        var entries = harness.ReadBack(table, first * sizeof(ulong), (lastExclusive - first) * sizeof(ulong));
+        for (ulong page = 0; page < lastExclusive - first; page++)
+            Assert.Equal(owner.DeviceAddress + (page << GuestBufferCache.CachingPageBits), BitConverter.ToUInt64(entries, (int)page * sizeof(ulong)));
+        Assert.All(harness.ReadBack(table, GuestBufferCache.BdaPageTableSize - 0x1000, 0x1000), value => Assert.Equal(0, value));
+        var sparse = Assert.IsType<SparseGpuBuffer>(table);
+        Assert.InRange(sparse.ResidentBytes, 1UL, 4UL << 20);
         harness.Shutdown();
     }
 }

@@ -443,13 +443,17 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             RobustBufferAccess = baseFeatures.RobustBufferAccess,
             VertexPipelineStoresAndAtomics = baseFeatures.VertexPipelineStoresAndAtomics,
         };
-        var priority = 1f;
+        // As on the presenter's device: a sparse device-address page table, bound through a second main-family queue.
+        var sparseTable = SparseGpuBuffer.IsSupported(vk, physical, family);
+        enabledFeatures.SparseBinding = sparseTable;
+        enabledFeatures.SparseResidencyBuffer = sparseTable;
+        var priorities = stackalloc float[2] { 1f, 1f };
         var queueInfo = new DeviceQueueCreateInfo
         {
             SType = StructureType.DeviceQueueCreateInfo,
             QueueFamilyIndex = family,
-            QueueCount = 1,
-            PQueuePriorities = &priority,
+            QueueCount = sparseTable ? 2u : 1u,
+            PQueuePriorities = priorities,
         };
         timelineFeatures.TimelineSemaphore = true;
         vulkan13Features = new PhysicalDeviceVulkan13Features
@@ -580,6 +584,11 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             RobustBufferAccess2 = robustBufferAccess2,
             NativeFloat16Conversions = nativeFloat16,
         };
+        if (sparseTable)
+        {
+            vk.GetDeviceQueue(device, family, 1, out var sparseQueue);
+            result.DeviceInfo.SparseBindQueue = sparseQueue;
+        }
         if (validation)
         {
             result.RegisterDebugMessenger();

@@ -170,6 +170,37 @@ public unsafe class GpuBuffer : IDisposable
         }
     }
 
+    // A device-local sparse-residency buffer with no memory bound: SparseGpuBuffer binds its pages itself.
+    protected GpuBuffer(GpuDeviceInfo device, SubmissionScheduler scheduler, BufferUsageFlags flags, ulong size, out MemoryRequirements requirements)
+    {
+        _device = device;
+        _scheduler = scheduler;
+        Usage = GpuBufferUsage.DeviceLocal;
+        Size = size;
+        var sharedFamilies = device.SharedQueueFamilies;
+        fixed (uint* families = sharedFamilies)
+        {
+            var bufferInfo = new BufferCreateInfo
+            {
+                SType = StructureType.BufferCreateInfo,
+                Flags = BufferCreateFlags.SparseBindingBit | BufferCreateFlags.SparseResidencyBit,
+                Size = size,
+                Usage = flags,
+                SharingMode = sharedFamilies is { Length: > 1 } ? SharingMode.Concurrent : SharingMode.Exclusive,
+                QueueFamilyIndexCount = sharedFamilies is { Length: > 1 } ? (uint)sharedFamilies.Length : 0,
+                PQueueFamilyIndices = sharedFamilies is { Length: > 1 } ? families : null,
+            };
+            RequireSuccess(device.Vk.CreateBuffer(device.Device, &bufferInfo, null, out _handle), "vkCreateBuffer(sparse)");
+        }
+
+        device.Vk.GetBufferMemoryRequirements(device.Device, _handle, out requirements);
+    }
+
+    // Frees memory a subclass bound itself, after the native buffer is destroyed.
+    protected virtual void ReleaseBoundMemory()
+    {
+    }
+
     public VkBuffer Handle => _handle;
 
     public ulong Size { get; }
@@ -583,6 +614,7 @@ public unsafe class GpuBuffer : IDisposable
             _device.FreeMemory(_memory);
         }
 
+        ReleaseBoundMemory();
         _handle = default;
         _memory = default;
     }
