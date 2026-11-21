@@ -210,6 +210,31 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
         return exceeds;
     }
 
+    // Whether any device-local heap is at its OS budget, as ExceedsBudget measures it for an empty allocation.
+    public bool DeviceLocalBudgetReached()
+    {
+        if (ReadHeapBudget is null && !MemoryBudgetSupported)
+        {
+            return false;
+        }
+
+        for (uint heap = 0; heap < MemoryHeapCount; heap++)
+        {
+            if (!IsDeviceLocalHeap(heap))
+            {
+                continue;
+            }
+
+            var (usage, budget) = ReadHeapBudget?.Invoke(heap) ?? QueryHeapBudget(heap);
+            if (usage + GetMemoryHeapSize(heap) / 32 > budget)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private int _loggedBudgetReached;
 
     private (ulong Usage, ulong Budget) QueryHeapBudget(uint heap)

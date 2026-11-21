@@ -459,6 +459,11 @@ public sealed partial class GuestImageCache
     // before it did not is parked as before, so the one-off images a title places in the same memory frame after frame do
     // not pile up (each registered image watches its pages, and a page holds at most 127 watches). The serial overlap and
     // the render workers' read-only overlap must agree.
+    // Both aliases stay only while the device has room for them: at its memory budget the OS moves the process's
+    // allocations to system memory and pages them back while the GPU runs, and on an 8 GiB GPU near full RAM a load
+    // surge then outlasted the 2 s GPU timeout (device lost). The state is taken once per frame, with the frame tick.
+    private volatile bool _keepRecurringAliases = true;
+
     private bool UsedThisFrameForOverlap(CachedImage cached)
     {
         if (!cached.Registered)
@@ -468,7 +473,7 @@ public sealed partial class GuestImageCache
 
         var lastUse = _recencyQueue.GetLastUseTick(cached.RecencyEntryIndex);
         return lastUse >= _collectionTick ||
-               (lastUse + 1 == _collectionTick && cached.PreviousUseTick != ulong.MaxValue && cached.PreviousUseTick + 2 == _collectionTick);
+               (_keepRecurringAliases && lastUse + 1 == _collectionTick && cached.PreviousUseTick != ulong.MaxValue && cached.PreviousUseTick + 2 == _collectionTick);
     }
 
     private OverlapResolution ResolveOverlap(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier cachedImageIdentifier, ResourceSlotIdentifier mergedImageIdentifier)

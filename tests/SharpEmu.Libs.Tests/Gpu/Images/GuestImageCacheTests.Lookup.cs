@@ -106,31 +106,45 @@ public sealed partial class GuestImageCacheTests
 
     // Two aliases of the same memory that a title uses every frame swapped at each one's first use in a frame, each
     // request parking the other. An image used in each of the two frames before is a recurring alias and stays
-    // registered; an image used in one frame only is parked after it, as above.
-    [Fact]
-    public void FindImage_AnImageUsedInEachOfTheTwoFramesBeforeStaysRegistered()
+    // registered; an image used in one frame only is parked after it, as above. At the device's memory budget a
+    // recurring alias is parked like any other: keeping both aliases moved allocations to system memory.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FindImage_AnImageUsedInEachOfTheTwoFramesBeforeStaysRegisteredBelowTheBudget(bool budgetReached)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
-        const uint width = 128;
-        var address = harness.MapBacked(0x20000, ReadWrite);
-        var first = LinearRequest(address, width * width * 4, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
-            new Extent3D(width, width, 1), 1, 4, 1);
-        var recurringId = harness.Acquire(ref first);
-        harness.Worker.Run(() => harness.Images.RunGarbageCollector());
-        var second = LinearRequest(address, width * width * 4, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
-            new Extent3D(width, width, 1), 1, 4, 1);
-        Assert.Equal(recurringId, harness.Acquire(ref second));
-        AgeBeyondTheRemovalWindow(harness, recurringId, framesEnded: 1);
+        var device = harness.Vulkan.DeviceInfo;
+        device.ReadHeapBudget = budgetReached
+            ? heap => (device.GetMemoryHeapSize(heap), device.GetMemoryHeapSize(heap))
+            : static _ => (0, ulong.MaxValue);
+        try
+        {
+            const uint width = 128;
+            var address = harness.MapBacked(0x20000, ReadWrite);
+            var first = LinearRequest(address, width * width * 4, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+                new Extent3D(width, width, 1), 1, 4, 1);
+            var recurringId = harness.Acquire(ref first);
+            harness.Worker.Run(() => harness.Images.RunGarbageCollector());
+            var second = LinearRequest(address, width * width * 4, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+                new Extent3D(width, width, 1), 1, 4, 1);
+            Assert.Equal(recurringId, harness.Acquire(ref second));
+            AgeBeyondTheRemovalWindow(harness, recurringId, framesEnded: 1);
 
-        var inside = LinearRequest(address + 0x8000, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
-            new Extent3D(64, 64, 1), 1, 4, 1);
-        harness.Acquire(ref inside);
+            var inside = LinearRequest(address + 0x8000, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+                new Extent3D(64, 64, 1), 1, 4, 1);
+            harness.Acquire(ref inside);
 
-        Assert.True(harness.Images.Contains(recurringId));
-        Assert.False(harness.Image(recurringId).Parked);
+            Assert.True(harness.Images.Contains(recurringId));
+            Assert.Equal(budgetReached, harness.Image(recurringId).Parked);
 
-        harness.Shutdown();
+            harness.Shutdown();
+        }
+        finally
+        {
+            device.ReadHeapBudget = null;
+        }
     }
 
     [Fact]

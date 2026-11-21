@@ -18,6 +18,11 @@ public sealed partial class GuestImageCache
     {
         using var held = _lock.Hold();
         var tick = endsFrame ? _collectionTick++ : _collectionTick;
+        if (endsFrame)
+        {
+            _keepRecurringAliases = !_device.DeviceLocalBudgetReached();
+        }
+
         if (endsFrame && SharpEmu.Libs.VideoOut.RenderPhaseProfile.Enabled && tick % 300 == 0)
             ReportImageMemory("collection", true, tick);
         ExpireParkedImages(tick);
