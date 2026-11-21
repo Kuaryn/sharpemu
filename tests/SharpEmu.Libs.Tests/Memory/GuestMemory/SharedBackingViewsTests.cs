@@ -424,9 +424,10 @@ public sealed class SharedBackingViewsTests
     }
     // Reading a never-written page of the backing gives it RAM (the section has no shared zero page). A large read
     // hands the whole granules it found all zero back, so a render target the guest never wrote costs no RAM for its
-    // upload; a granule with data stays resident.
+    // upload; a granule with data stays resident. A granule read again soon after (a buffer uploaded every frame) stays
+    // resident: releasing it each time would fault it in on every read.
     [Fact]
-    public unsafe void LargeReads_ReleaseTheZeroGranulesTheyTouched()
+    public unsafe void LargeReads_ReleaseTheZeroGranulesTheyTouched_ButNotOnEveryRead()
     {
         if (!OperatingSystem.IsWindows()) return;
         const ulong Granule = 0x10000;
@@ -440,18 +441,18 @@ public sealed class SharedBackingViewsTests
         try
         {
             *(ulong*)(baseAddress + Granule + 8) = Marker;
-            foreach (var singleView in new[] { true, false })
+            foreach (var firstRead in new[] { true, false })
             {
                 var bytes = new byte[Size];
-                Assert.True(singleView ? store.TryReadSingleView(baseAddress, bytes) : store.TryReadBacking(baseAddress, bytes));
-                Assert.Equal(Marker, System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan((int)Granule + 8)));
+                Assert.True(firstRead ? store.TryReadSingleView(baseAddress, bytes) : store.TryReadBacking(baseAddress, bytes));
                 Assert.Equal((int)Granule + 8, bytes.AsSpan().IndexOfAnyExcept((byte)0));
+                Assert.Equal(Marker, System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan((int)Granule + 8)));
                 Assert.True(bytes.AsSpan((int)Granule + 16).IndexOfAnyExcept((byte)0) < 0);
                 for (ulong page = 0; page < Size; page += 0x1000)
                 {
                     var granule = page / Granule;
-                    Assert.True(IsResident(store.AliasBase + page) == (granule == 1),
-                        $"alias page 0x{page:X} (granule {granule}) singleView={singleView}");
+                    Assert.True(IsResident(store.AliasBase + page) == (granule == 1 || !firstRead),
+                        $"alias page 0x{page:X} (granule {granule}) firstRead={firstRead}");
                 }
             }
         }

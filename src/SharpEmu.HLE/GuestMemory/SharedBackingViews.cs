@@ -223,10 +223,15 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
     }
 
     private const int ZeroGranuleBytes = 64 * 1024;
+    private const int ZeroReleaseIntervalMs = 1000;
+    private readonly long _zeroClockStart = Environment.TickCount64;
+    // Per granule of the backing: when the read last released it (ms after _zeroClockStart, low bit set), 0 for never.
+    private int[]? _zeroReleasedAt;
 
     // Reading a backing page that nothing has written still gives it RAM: the section has no shared zero page. So a
     // large read (an upload of a render target the guest never wrote) hands the whole granules it found all zero back
-    // to the free memory; their contents stay zero, and a later access faults them in again.
+    // to the free memory; their contents stay zero, and a later access faults them in again. A granule released less
+    // than ZeroReleaseIntervalMs ago is kept: a buffer read every frame would otherwise fault in on every read.
     private void CopyFromAlias(ulong source, Span<byte> data)
     {
         if (data.Length < ZeroGranuleBytes)
@@ -242,7 +247,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
             var next = Math.Min(end, (cursor | (ZeroGranuleBytes - 1)) + 1);
             var chunk = new ReadOnlySpan<byte>((void*)cursor, (int)(next - cursor));
             chunk.CopyTo(data[(int)(cursor - source)..]);
-            if (chunk.Length == ZeroGranuleBytes && chunk.IndexOfAnyExcept((byte)0) < 0)
+            if (chunk.Length == ZeroGranuleBytes && chunk.IndexOfAnyExcept((byte)0) < 0 && TakeZeroRelease(cursor))
             {
                 if (zeroEnd != cursor)
                 {
@@ -257,6 +262,32 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         }
 
         ReleaseZeroRun(zeroStart, zeroEnd);
+    }
+
+    private bool TakeZeroRelease(ulong alias)
+    {
+        var granule = (alias - AliasBase) / ZeroGranuleBytes;
+        var releasedAt = Volatile.Read(ref _zeroReleasedAt);
+        if (releasedAt == null)
+        {
+            _ = Interlocked.CompareExchange(ref _zeroReleasedAt, new int[(Size + ZeroGranuleBytes - 1) / ZeroGranuleBytes], null);
+            releasedAt = _zeroReleasedAt!;
+        }
+
+        if (alias < AliasBase || granule >= (ulong)releasedAt.Length)
+        {
+            return false;
+        }
+
+        var now = (int)(Environment.TickCount64 - _zeroClockStart) | 1;
+        var last = Volatile.Read(ref releasedAt[granule]);
+        if (last != 0 && now - last < ZeroReleaseIntervalMs)
+        {
+            return false;
+        }
+
+        Volatile.Write(ref releasedAt[granule], now);
+        return true;
     }
 
     private void ReleaseZeroRun(ulong start, ulong end)
