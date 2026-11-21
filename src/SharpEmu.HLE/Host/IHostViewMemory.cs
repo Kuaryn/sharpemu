@@ -34,6 +34,12 @@ public interface IHostViewMemory
 
     bool ChangeAccess(ulong address, ulong size, HostPageProtection protection);
 
+    // Drops the pages from the process working set; their contents stay. A backing page that no view keeps resident
+    // goes back to the free memory, and the next access faults it in again.
+    void ReleaseResidentPages(ulong address, ulong size)
+    {
+    }
+
     // Releases every private commit and placeholder that remains inside an owned range.
     bool FreeOwnedRange(ulong address, ulong size);
 }

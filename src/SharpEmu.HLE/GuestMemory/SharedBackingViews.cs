@@ -118,7 +118,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
 
         try
         {
-            new ReadOnlySpan<byte>((void*)source, data.Length).CopyTo(data);
+            CopyFromAlias(source, data);
             return true;
         }
         finally
@@ -181,7 +181,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         {
             try
             {
-                new ReadOnlySpan<byte>((void*)source, data.Length).CopyTo(data);
+                CopyFromAlias(source, data);
                 return true;
             }
             finally
@@ -203,7 +203,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
                     }
 
                     if (_activeCopies != 0 && WaitForBufferCopyConflict(offset, data)) continue;
-                    new ReadOnlySpan<byte>((void*)(AliasBase + offset), data.Length).CopyTo(data);
+                    CopyFromAlias(AliasBase + offset, data);
                     return true;
                 }
 
@@ -215,11 +215,56 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
 
                 foreach (var (backing, dataOffset, bytes) in pieces)
                 {
-                    new ReadOnlySpan<byte>((void*)backing, bytes).CopyTo(data.Slice(dataOffset, bytes));
+                    CopyFromAlias(backing, data.Slice(dataOffset, bytes));
                 }
 
                 return true;
             }
+    }
+
+    private const int ZeroGranuleBytes = 64 * 1024;
+
+    // Reading a backing page that nothing has written still gives it RAM: the section has no shared zero page. So a
+    // large read (an upload of a render target the guest never wrote) hands the whole granules it found all zero back
+    // to the free memory; their contents stay zero, and a later access faults them in again.
+    private void CopyFromAlias(ulong source, Span<byte> data)
+    {
+        if (data.Length < ZeroGranuleBytes)
+        {
+            new ReadOnlySpan<byte>((void*)source, data.Length).CopyTo(data);
+            return;
+        }
+
+        var end = source + (ulong)data.Length;
+        ulong zeroStart = 0, zeroEnd = 0;
+        for (var cursor = source; cursor < end;)
+        {
+            var next = Math.Min(end, (cursor | (ZeroGranuleBytes - 1)) + 1);
+            var chunk = new ReadOnlySpan<byte>((void*)cursor, (int)(next - cursor));
+            chunk.CopyTo(data[(int)(cursor - source)..]);
+            if (chunk.Length == ZeroGranuleBytes && chunk.IndexOfAnyExcept((byte)0) < 0)
+            {
+                if (zeroEnd != cursor)
+                {
+                    ReleaseZeroRun(zeroStart, zeroEnd);
+                    zeroStart = cursor;
+                }
+
+                zeroEnd = next;
+            }
+
+            cursor = next;
+        }
+
+        ReleaseZeroRun(zeroStart, zeroEnd);
+    }
+
+    private void ReleaseZeroRun(ulong start, ulong end)
+    {
+        if (end > start)
+        {
+            _host.ReleaseResidentPages(start, end - start);
+        }
     }
 
     // Use temporary storage if a copy segment can overwrite another segment's source.

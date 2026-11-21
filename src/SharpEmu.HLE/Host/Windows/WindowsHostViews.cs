@@ -245,6 +245,8 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
     public bool ChangeAccess(ulong address, ulong size, HostPageProtection protection) =>
         VirtualProtect((void*)address, (nuint)size, GetNativeProtection(protection), out _);
 
+    public void ReleaseResidentPages(ulong address, ulong size) => _ = VirtualUnlock((void*)address, (nuint)size);
+
     public bool FreeOwnedRange(ulong address, ulong size)
     {
         var end = address + size;
@@ -382,6 +384,11 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
 
     [LibraryImport("kernel32.dll")]
     private static partial void GetSystemInfo(out SystemInfo info);
+
+    // Unlocking pages that are not locked removes them from the working set; it then reports ERROR_NOT_LOCKED.
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool VirtualUnlock(void* address, nuint size);
 
     [LibraryImport("kernel32.dll")]
     private static partial void* GetCurrentProcess();

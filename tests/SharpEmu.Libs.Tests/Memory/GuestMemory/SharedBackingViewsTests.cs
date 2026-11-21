@@ -422,4 +422,61 @@ public sealed class SharedBackingViewsTests
         Assert.True(host.JoinHoles(baseAddress, hole));
         Assert.True(host.FreeHole(baseAddress, hole));
     }
+    // Reading a never-written page of the backing gives it RAM (the section has no shared zero page). A large read
+    // hands the whole granules it found all zero back, so a render target the guest never wrote costs no RAM for its
+    // upload; a granule with data stays resident.
+    [Fact]
+    public unsafe void LargeReads_ReleaseTheZeroGranulesTheyTouched()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const ulong Granule = 0x10000;
+        const ulong Size = 4 * Granule;
+        var host = HostViewMemory.Create();
+        using var store = new SharedBackingViews(host, BackingSize);
+        var hole = AlignUp(2 * Size, host.Granularity);
+        var baseAddress = ReserveFreeHole(host, hole);
+        Assert.True(host.SplitHole(baseAddress, Size));
+        Assert.True(store.TryMapReservedRange(baseAddress, Size, 0, HostPageProtection.ReadWrite, out _));
+        try
+        {
+            *(ulong*)(baseAddress + Granule + 8) = Marker;
+            foreach (var singleView in new[] { true, false })
+            {
+                var bytes = new byte[Size];
+                Assert.True(singleView ? store.TryReadSingleView(baseAddress, bytes) : store.TryReadBacking(baseAddress, bytes));
+                Assert.Equal(Marker, System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan((int)Granule + 8)));
+                Assert.Equal((int)Granule + 8, bytes.AsSpan().IndexOfAnyExcept((byte)0));
+                Assert.True(bytes.AsSpan((int)Granule + 16).IndexOfAnyExcept((byte)0) < 0);
+                for (ulong page = 0; page < Size; page += 0x1000)
+                {
+                    var granule = page / Granule;
+                    Assert.True(IsResident(store.AliasBase + page) == (granule == 1),
+                        $"alias page 0x{page:X} (granule {granule}) singleView={singleView}");
+                }
+            }
+        }
+        finally
+        {
+            Assert.True(store.Unmap(baseAddress, Size, out _));
+            Assert.True(host.JoinHoles(baseAddress, hole));
+            Assert.True(host.FreeHole(baseAddress, hole));
+        }
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct WorkingSetExInformation
+    {
+        public ulong VirtualAddress;
+        public ulong VirtualAttributes;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "K32QueryWorkingSetEx")]
+    private static extern unsafe int QueryWorkingSetEx(nint process, WorkingSetExInformation* info, uint size);
+
+    private static unsafe bool IsResident(ulong address)
+    {
+        var info = new WorkingSetExInformation { VirtualAddress = address };
+        Assert.NotEqual(0, QueryWorkingSetEx(-1, &info, (uint)sizeof(WorkingSetExInformation)));
+        return (info.VirtualAttributes & 1) != 0;
+    }
 }
