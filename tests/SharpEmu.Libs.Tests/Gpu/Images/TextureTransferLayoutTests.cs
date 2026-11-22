@@ -129,6 +129,16 @@ public sealed class TextureTransferLayoutTests
         Assert.Contains(fatal.Messages, message => message.Contains("upload format is unknown"));
     }
 
+    // Yotei 2.002 samples an 8-bit depth-tiled surface (2304x1296) as a texture; publishing it before an overlap
+    // drops it reads it back in the same layout its upload uses (India 3469/3476/3477 stopped on this readback).
+    [Fact]
+    public void EightBitDepthTiledTexture_HasATransferLayout()
+    {
+        var layout = TextureTransferLayout.Compute(GuestPixelFormat.Bits8UInt, 2304, 1296, 1, 1, GuestTileMode.Depth, 3538944, true, false, "test");
+        Assert.Equal(TileBlockKind.Depth64KB, layout.Surface.Texture.Block.Kind);
+        Assert.NotEmpty(layout.BuildCopies());
+    }
+
     private static SharpEmu.ShaderCompiler.Gen5PixelOutputKind KindOf(Format host)
     {
         var name = host.ToString();
