@@ -19,12 +19,25 @@ public sealed partial class GuestImageCache
         if (image.PopinReadWatch == range) return;
         ReleasePopinReadWatch(image);
         if (!image.Registered || image.DepthOwner.IsValid || ImageDescription.IsEmptyRange(range) ||
-            (image.Description.IsTiled && !image.Description.IsDepth) || !PlanDownload(image).Valid)
+            !CanPlanPopinDownload(image) || !PlanDownload(image).Valid)
             return;
 
         image.PopinReadWatch = range;
         _pages.EnableSharedReadWatches();
         _pages.AddWatch(range.Address, range.Size, blockReads: true);
+    }
+
+    // PlanDownload ends the process on a layout it cannot transfer, and this runs on every first GPU write of an
+    // image: arm only depth-plane images and linear images whose element layout is known.
+    private static bool CanPlanPopinDownload(CachedImage image)
+    {
+        ref readonly var info = ref image.Description;
+        if (info.HasDepthPlaneLayout) return true;
+        if (info.IsTiled) return false;
+        var format = UploadRole(image) == ImageRole.ColorTarget
+            ? info.BytesPerBlock is 1 or 2 or 4 or 8 or 16 ? ImageDescription.RenderTargetTransferFormat(info.BytesPerBlock) : GuestPixelFormat.Invalid
+            : info.GuestFormat;
+        return format != GuestPixelFormat.Invalid && TileGeometry.TryGetElementLayout(format, out _);
     }
 
     private void ReleasePopinReadWatch(CachedImage image)
