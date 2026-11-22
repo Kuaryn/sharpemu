@@ -404,6 +404,37 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    private const uint ComparisonChainWidth = 8, ComparisonChainHeight = 4, ComparisonChainLevels = 3;
+
+    // A mip-chained float texture sampled with a depth comparison (a depth pyramid built by compute passes): the
+    // host image has a depth format, the guest bytes keep the texture's layout.
+    private static ImageRequest ComparisonChain(ulong address) =>
+        ImageRequestBuilders.Texture(
+            RegisterWords.Texture(address, GuestPixelFormat.Bits32Float, ComparisonChainWidth, ComparisonChainHeight,
+                lastLevel: ComparisonChainLevels - 1, maxMip: ComparisonChainLevels - 1),
+            new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float, DepthCompare: true)).Request;
+
+    // Every guest word of the chain is its own depth in [0, 1).
+    private static uint[] ComparisonChainWords(ulong size, uint seed) =>
+        Enumerable.Range(0, (int)(size / 4)).Select(index => BitConverter.SingleToUInt32Bits((seed + (uint)index) / 4096f)).ToArray();
+
+    private static uint[] ComparisonChainLevel(in ImageDescription layout, uint[] words, int level)
+    {
+        var mip = layout.MipLayout[level];
+        var width = Math.Max(layout.Extent.Width >> level, 1);
+        var height = Math.Max(layout.Extent.Height >> level, 1);
+        var texels = new uint[width * height];
+        for (uint y = 0; y < height; y++)
+        {
+            for (uint x = 0; x < width; x++)
+            {
+                texels[y * width + x] = words[mip.Offset / 4 + y * mip.Pitch + x];
+            }
+        }
+
+        return texels;
+    }
+
     [Fact]
     public void ComparisonTextureMipChain_ReadsBackInItsTextureLayout()
     {
