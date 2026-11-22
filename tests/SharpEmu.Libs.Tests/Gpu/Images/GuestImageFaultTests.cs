@@ -4,6 +4,7 @@
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
@@ -46,6 +47,8 @@ public sealed class GuestImageFaultTests
         }
 
         using var harness = new CacheHarness(vulkan);
+        // Write watches only: the default CPU read watch (pop-in fix) would block the reads this guest makes.
+        harness.Images.PopinVariant = PopinFixVariant.None;
         using var fatal = new FatalScope();
         GuestGpuMemoryHook.Attach(harness.Gpu);
         try

@@ -4,6 +4,7 @@
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
@@ -162,6 +163,8 @@ public sealed class GuestImageCacheLockTests : IClassFixture<HeadlessVulkanFixtu
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
+        // Write watches only: the default CPU read watch (pop-in fix) would also block reads of the image page.
+        harness.Images.PopinVariant = PopinFixVariant.None;
         var address = harness.MapBacked(0x10000, ReadWrite);
         Assert.Equal(HostPageProtection.ReadWrite, harness.Protection(address));
 
