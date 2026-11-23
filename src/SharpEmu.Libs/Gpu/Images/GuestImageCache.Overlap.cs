@@ -325,16 +325,36 @@ public sealed partial class GuestImageCache
     // frame's content instead of starting from stale guest bytes.
     private bool SyncResizedSibling(ResourceSlotIdentifier imageIdentifier)
     {
-        var image = _slots[imageIdentifier];
-        if (image.Description.IsDepth || ImageDescription.IsEmptyRange(image.Description.Data) ||
-            image.Description.Resources.Layers != 1 || image.Backing.Samples != 1)
+        var newest = FindNewerResizedSibling(imageIdentifier);
+        if (!newest.IsValid)
         {
             return false;
         }
 
+        var image = _slots[imageIdentifier];
+        var source = _slots[newest];
+        var width = Math.Min(source.Description.Extent.Width, image.Description.Extent.Width);
+        var height = Math.Min(source.Description.Extent.Height, image.Description.Extent.Height);
+        WatchImage(imageIdentifier);
+        image.CopyRegionFrom(source, 0, 0, 0, width, height);
+        image.MarkGpuModified();
+        return true;
+    }
+
+    // The newest GPU-written other size of this surface that the GPU wrote after the image, when its shared rectangle can
+    // be copied. Sizes share their start address, so only the images over the first byte are candidates.
+    private ResourceSlotIdentifier FindNewerResizedSibling(ResourceSlotIdentifier imageIdentifier)
+    {
+        var image = _slots[imageIdentifier];
+        if (image.Description.IsDepth || ImageDescription.IsEmptyRange(image.Description.Data) ||
+            image.Description.Resources.Layers != 1 || image.Backing.Samples != 1)
+        {
+            return ResourceSlotIdentifier.Invalid;
+        }
+
         var newest = ResourceSlotIdentifier.Invalid;
         var newestWrite = image.GpuWriteSequence;
-        foreach (var candidateIdentifier in FindImagesInRange(image.Description.Data.Address, image.Description.Data.Size, pageOverlap: false))
+        foreach (var candidateIdentifier in FindImagesInRange(image.Description.Data.Address, 1, pageOverlap: false))
         {
             if (candidateIdentifier == imageIdentifier || _slots.TryGet(candidateIdentifier) is not { } candidate || !candidate.Registered ||
                 candidate.DepthOwner.IsValid || candidate.GpuWriteSequence <= newestWrite || !candidate.IsGpuModified ||
@@ -349,28 +369,20 @@ public sealed partial class GuestImageCache
 
         if (!newest.IsValid)
         {
-            return false;
+            return ResourceSlotIdentifier.Invalid;
         }
 
         var source = _slots[newest];
         // Newer guest bytes reach the image through its own refresh; copying the sibling
         // would paint stale GPU contents over them.
-        if (source.Backing.Format != image.Backing.Format || source.IsBufferModified || source.IsCpuDirty || image.IsBufferModified)
+        if (source.Backing.Format != image.Backing.Format || source.IsBufferModified || source.IsCpuDirty || image.IsBufferModified ||
+            Math.Min(source.Description.Extent.Width, image.Description.Extent.Width) == 0 ||
+            Math.Min(source.Description.Extent.Height, image.Description.Extent.Height) == 0)
         {
-            return false;
+            return ResourceSlotIdentifier.Invalid;
         }
 
-        var width = Math.Min(source.Description.Extent.Width, image.Description.Extent.Width);
-        var height = Math.Min(source.Description.Extent.Height, image.Description.Extent.Height);
-        if (width == 0 || height == 0)
-        {
-            return false;
-        }
-
-        WatchImage(imageIdentifier);
-        image.CopyRegionFrom(source, 0, 0, 0, width, height);
-        image.MarkGpuModified();
-        return true;
+        return newest;
     }
 
     private void CopyIntoMip(ResourceSlotIdentifier destinationImageIdentifier, ResourceSlotIdentifier sourceImageIdentifier, uint mip, uint layer)

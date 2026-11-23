@@ -225,12 +225,23 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // The same hand-over for a texture that already exists: it holds guest contents, and an image of another shape
     // has drawn into its memory since (a transient heap; Ghost of Yotei's upscaler samples R16F 1080p memory that its
     // dynamic-resolution R8 targets draw each frame, and kept the bytes of the frame the texture was made in).
+    // Another size of the same surface that drew since gives its shared rectangle, as it does to a new size.
     private void HandOverNewerImagesToTexture(ResourceSlotIdentifier imageIdentifier)
     {
         GuestSpan range;
         using (var held = _lock.Hold())
         {
-            if (_slots.TryGet(imageIdentifier) is not { } image || !HasNewerImageOfAnotherShape(imageIdentifier, image))
+            if (_slots.TryGet(imageIdentifier) is not { } image)
+            {
+                return;
+            }
+
+            if (image.Registered)
+            {
+                SyncResizedSibling(imageIdentifier);
+            }
+
+            if (!HasNewerImageOfAnotherShape(imageIdentifier, image))
             {
                 return;
             }
@@ -249,9 +260,13 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
     }
 
+    // Whether a texture use must first take what another image drew into its memory (HandOverNewerImagesToTexture).
+    private bool HasNewerImageContents(ResourceSlotIdentifier imageIdentifier, CachedImage image) =>
+        image.Registered && (FindNewerResizedSibling(imageIdentifier).IsValid || HasNewerImageOfAnotherShape(imageIdentifier, image));
+
     // Whether this guest-content texture shares its start address with a GPU-written image of another extent or pitch, the
     // overlap a new image takes over at its creation (LookUpImage); same-layout aliases and resize siblings keep their own
-    // copies (SynchronizeAliases, SyncResizedSibling). The caller holds the lock.
+    // copies (SynchronizeAliases, SyncResizedSibling). Such images are over the texture's first byte. The caller holds the lock.
     private bool HasNewerImageOfAnotherShape(ResourceSlotIdentifier imageIdentifier, CachedImage image)
     {
         ref readonly var info = ref image.Description;
@@ -260,7 +275,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             return false;
         }
 
-        foreach (var otherIdentifier in FindImagesInRange(info.Data.Address, info.Data.Size, pageOverlap: false))
+        foreach (var otherIdentifier in FindImagesInRange(info.Data.Address, 1, pageOverlap: false))
         {
             if (otherIdentifier != imageIdentifier &&
                 _slots.TryGet(otherIdentifier) is { Registered: true, IsGpuModified: true, SafeToDownload: true, RawWriteAfterGpuWrite: false } other &&
