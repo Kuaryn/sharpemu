@@ -473,6 +473,43 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A texture made from guest memory before an image of another shape draws into that memory (a transient heap:
+    // Ghost of Yotei's upscaler samples R16F 1080p memory that its dynamic-resolution R8 targets draw each frame)
+    // reads what the GPU wrote there since, frame after frame, as unified memory shows it.
+    [Fact]
+    public unsafe void ATextureOverMemoryAnImageOfAnotherShapeDrawsLater_ReadsEachNewerWrite()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var texture = LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(128, 32, 1), 1, 4, 1);
+        var textureId = harness.Acquire(ref texture);
+        Assert.All(harness.ReadImageBytes(harness.Image(textureId)).Chunk(4), word => Assert.Equal(Bytes(0u), word));
+
+        var target = AsColorTarget(LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1));
+        var targetId = harness.Acquire(ref target);
+        Assert.NotEqual(textureId, targetId);
+        foreach (var value in new[] { 0x11111111u, 0x22222222u })
+        {
+            harness.Worker.Run(() =>
+            {
+                var image = harness.Image(targetId);
+                var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+                image.Transition(AccessFlags.TransferWriteBit, null, command);
+                var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+                var clear = new ClearColorValue { Uint32_0 = value, Uint32_1 = value, Uint32_2 = value, Uint32_3 = value };
+                _vulkan.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+                harness.Images.MarkGpuWritten(targetId);
+            });
+
+            var again = texture;
+            Assert.Equal(textureId, harness.Acquire(ref again));
+            Assert.All(harness.ReadImageBytes(harness.Image(textureId)).Chunk(4), word => Assert.Equal(Bytes(value), word));
+        }
+
+        harness.Shutdown();
+    }
+
     [Fact]
     public void FullColorClear_SkipsSourceBufferAndRetainsWriteObservation()
     {

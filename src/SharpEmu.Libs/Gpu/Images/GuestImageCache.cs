@@ -222,6 +222,61 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
     }
 
+    // The same hand-over for a texture that already exists: it holds guest contents, and an image of another shape
+    // has drawn into its memory since (a transient heap; Ghost of Yotei's upscaler samples R16F 1080p memory that its
+    // dynamic-resolution R8 targets draw each frame, and kept the bytes of the frame the texture was made in).
+    private void HandOverNewerImagesToTexture(ResourceSlotIdentifier imageIdentifier)
+    {
+        GuestSpan range;
+        using (var held = _lock.Hold())
+        {
+            if (_slots.TryGet(imageIdentifier) is not { } image || !HasNewerImageOfAnotherShape(imageIdentifier, image))
+            {
+                return;
+            }
+
+            range = image.Description.Data;
+        }
+
+        if (!PublishPartlyWrittenImages(range.Address, range.Size, wholeImages: true))
+        {
+            return;
+        }
+
+        using (var held = _lock.Hold())
+        {
+            _slots.TryGet(imageIdentifier)?.MarkBufferModified();
+        }
+    }
+
+    // Whether this guest-content texture shares its start address with a GPU-written image of another extent or pitch, the
+    // overlap a new image takes over at its creation (LookUpImage); same-layout aliases and resize siblings keep their own
+    // copies (SynchronizeAliases, SyncResizedSibling). The caller holds the lock.
+    private bool HasNewerImageOfAnotherShape(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    {
+        ref readonly var info = ref image.Description;
+        if (!image.Registered || image.IsGpuModified || image.DepthOwner.IsValid || info.IsDepth || ImageDescription.IsEmptyRange(info.Data))
+        {
+            return false;
+        }
+
+        foreach (var otherIdentifier in FindImagesInRange(info.Data.Address, info.Data.Size, pageOverlap: false))
+        {
+            if (otherIdentifier != imageIdentifier &&
+                _slots.TryGet(otherIdentifier) is { Registered: true, IsGpuModified: true, SafeToDownload: true, RawWriteAfterGpuWrite: false } other &&
+                !other.DepthOwner.IsValid && !other.Description.IsDepth && other.Description.Data.Address == info.Data.Address &&
+                (other.Description.Extent.Width != info.Extent.Width || other.Description.Extent.Height != info.Extent.Height ||
+                 other.Description.Pitch != info.Pitch) &&
+                !IsSameLayoutAlias(info, other.Description) && !IsResizeSibling(info, other.Description) &&
+                !HasNewerHandedOverImage(otherIdentifier, other))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private ResourceSlotIdentifier LookUpImage(ref ImageRequest request, bool exactFormat)
     {
         using var held = _lock.Hold();
@@ -523,6 +578,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
+        if (request.Role == ImageRole.Texture)
+        {
+            HandOverNewerImagesToTexture(imageIdentifier);
+        }
+
         using var held = _lock.Hold();
         var image = _slots[imageIdentifier];
         TouchImage(image);
