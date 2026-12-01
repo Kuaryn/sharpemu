@@ -854,10 +854,41 @@ public static partial class Gen5SpirvTranslator
                         Bitcast(_floatType, fusedBits));
                     break;
                 }
+                // V_MAD_F32 and V_MAC_F32 round the product before the add (only the V_FMA family is fused), so a
+                // fused lowering moves results by an ulp: a depth prepass and the pass that tests its depth for
+                // equality can then disagree on a vertex.
                 case "VMadF32":
-                case "VFmaF32":
                 case "VMadMkF32":
                 case "VMadAkF32":
+                    result = EmitFloatResult(
+                        instruction,
+                        _module.AddInstruction(
+                            SpirvOp.FAdd,
+                            _floatType,
+                            _module.AddInstruction(
+                                SpirvOp.FMul,
+                                _floatType,
+                                GetFloatSource(instruction, 0),
+                                GetFloatSource(instruction, 1)),
+                            GetFloatSource(instruction, 2)));
+                    break;
+                case "VMacF32":
+                {
+                    var addend = Bitcast(_floatType, LoadV(destination));
+                    result = EmitFloatResult(
+                        instruction,
+                        _module.AddInstruction(
+                            SpirvOp.FAdd,
+                            _floatType,
+                            _module.AddInstruction(
+                                SpirvOp.FMul,
+                                _floatType,
+                                GetFloatSource(instruction, 0),
+                                GetFloatSource(instruction, 1)),
+                            addend));
+                    break;
+                }
+                case "VFmaF32":
                 case "VFmaMkF32":
                 case "VFmaAkF32":
                     result = EmitFloatResult(
@@ -869,7 +900,6 @@ public static partial class Gen5SpirvTranslator
                             GetFloatSource(instruction, 1),
                             GetFloatSource(instruction, 2)));
                     break;
-                case "VMacF32":
                 case "VFmacF32":
                 {
                     var addend = Bitcast(_floatType, LoadV(destination));

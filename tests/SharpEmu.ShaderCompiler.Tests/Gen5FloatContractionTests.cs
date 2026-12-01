@@ -44,6 +44,33 @@ public sealed class Gen5FloatContractionTests
         Assert.Equal(kept ? arithmetic.Length : 0, decorated.Count);
     }
 
+    // V_MAD_F32 and V_MAC_F32 round the product before the add; only the V_FMA family is fused. Two vertex programs
+    // that order the same unfused multiply-adds differently must still agree to the bit, which a fused lowering breaks.
+    [Theory]
+    [InlineData("VMadF32", false)]
+    [InlineData("VMacF32", false)]
+    [InlineData("VFmaF32", true)]
+    [InlineData("VFmacF32", true)]
+    public void OnlyTheFmaFamilyLowersToAFusedMultiplyAdd(string opcode, bool fused)
+    {
+        var mad = opcode is "VMacF32" or "VFmacF32"
+            ? Vop2(0, opcode, 2, Gen5Operand.Vector(0), Gen5Operand.Vector(1))
+            : Vop3(0, opcode, 2, Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Vector(3));
+        var request = Request(Program(mad, EndProgram(8)), ShaderStage.Vertex);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var module = ReadInstructions(shader.Spirv);
+        var glsl = module.Where(instruction => instruction.Opcode == SpirvOp.ExtInstImport &&
+            Literal(instruction.Operands.AsSpan(1)) == "GLSL.std.450").Select(instruction => instruction.Operands[0]).FirstOrDefault();
+        var fma = module.Count(instruction => instruction.Opcode == SpirvOp.ExtInst && glsl != 0 &&
+            instruction.Operands[2] == glsl && instruction.Operands[3] == 50);
+        Assert.Equal(fused ? 1 : 0, fma);
+        if (!fused)
+        {
+            Assert.Contains(module, instruction => instruction.Opcode == SpirvOp.FMul);
+            Assert.Contains(module, instruction => instruction.Opcode == SpirvOp.FAdd);
+        }
+    }
+
     private static string Literal(ReadOnlySpan<uint> words)
     {
         var bytes = new byte[words.Length * sizeof(uint)];
