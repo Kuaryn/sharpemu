@@ -283,4 +283,22 @@ public sealed class BindlessHeapViewTableTests
         table.ReleaseIdle(idleBefore: 449, completedTick: 700, released.Add, idleBeforeFrame: 22);
         Assert.Equal([view], released);
     }
+
+    // A view that elements cannot be found for, whatever the idle views give up, leaves them theirs: they would read null
+    // until their shaders mark them again, for nothing.
+    [Fact]
+    public void AViewWithoutRoomTakesNoElementsOfOtherViews()
+    {
+        var table = new BindlessHeapViewTable(100);
+        var tiles = table.Acquire(Table(0x1000, 10), tick: 1, completedTick: 0, Unreleased, out _)!;
+        var pending = table.Acquire(Table(0x2000, 80, stride: 96), tick: 5, completedTick: 0, Unreleased, out _)!;
+
+        Assert.Null(table.Acquire(Table(0x3000, 40, stride: 136), tick: 6, completedTick: 4, Unreleased, out _));
+
+        Assert.Equal([tiles, pending], table.Regions);
+        // Once the pending view's commands completed, its elements are enough.
+        var released = new List<BindlessHeapViewTable.Region>();
+        Assert.NotNull(table.Acquire(Table(0x3000, 40, stride: 136), tick: 7, completedTick: 5, released.Add, out _));
+        Assert.Equal([pending], released);
+    }
 }

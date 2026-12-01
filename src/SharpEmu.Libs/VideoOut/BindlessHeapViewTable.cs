@@ -9,8 +9,8 @@ namespace SharpEmu.Libs.VideoOut;
 // descriptor offset (BindlessHeapDescriptor.ViewKey), as long as its records. A view that is read again keeps its run, so the elements the shaders marked
 // stay resolved. A new view takes over the run of a view of its shape that no pending command reads any more: a table the
 // guest allocates for each frame is the same records at another address, and most of its elements stay as they are.
-// Otherwise it takes free elements, then the elements of the views no pending command reads, least recently used first,
-// and at last shares the run of a view of its shape that is still read, as one heap that moved (a title's whole texture
+// Otherwise it takes free elements, then the elements of neighboring views no pending command reads, least recently used first,
+// when those are enough, and at last shares the run of a view of its shape that is still read, as one heap that moved (a title's whole texture
 // heap, kept in two copies, is larger than half of set 1).
 internal sealed class BindlessHeapViewTable(uint capacity)
 {
@@ -43,7 +43,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
 
     // The run of the heap view. A view without one takes over the run of a view of its shape last used at or before
     // completedTick (moved: the run holds this heap's records from now on, and its elements are to be compared with them),
-    // or free elements, or those of the least recently used views no pending command reads (released sees each one before
+    // or free elements, or those of neighboring views no pending command reads when they are enough (released sees each one before
     // its elements are taken), or shares the run of a view of its shape that is still read (moved). Null when the view has
     // no records or the table has no room for it.
     public Region? Acquire(in BindlessHeapDescriptor descriptor, ulong tick, ulong completedTick, Action<Region> released, out bool moved, long frame = 0) =>
@@ -97,17 +97,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         uint first;
         while (!TryFindGap(size, out position, out first))
         {
-            Region? oldest = null;
-            foreach (var candidate in _regions)
-            {
-                if (candidate != grownFrom && candidate.LastUsedTick <= completedTick && candidate.LastUsedTick < tick &&
-                    (oldest is null || candidate.LastUsedTick < oldest.LastUsedTick))
-                {
-                    oldest = candidate;
-                }
-            }
-
-            if (oldest is null)
+            if (FindReleasable(size, tick, completedTick, grownFrom) is not { } idleRuns)
             {
                 if (grownFrom is not null)
                 {
@@ -135,13 +125,51 @@ internal sealed class BindlessHeapViewTable(uint capacity)
                 return Move(shared, heap, tick, frame);
             }
 
-            Release(oldest, released);
+            foreach (var idleRun in idleRuns)
+            {
+                Release(idleRun, released);
+            }
+
+            _ = TryFindGap(size, out position, out first);
+            break;
         }
 
         region = new Region { Heap = heap, View = HeapView.Of(heap, first, records), Size = size, LastUsedTick = tick, LastUsedFrame = frame };
         _regions.Insert(position, region);
         _byHeap.Add(heap, region);
         return region;
+    }
+
+    // The neighboring runs no pending command reads that make room for this many elements when they are released, the
+    // least recently used ones; null when no such runs do (no view gives its elements up for nothing).
+    private Region[]? FindReleasable(uint records, ulong tick, ulong completedTick, Region? kept)
+    {
+        Region[]? found = null;
+        var foundNewest = ulong.MaxValue;
+        for (var start = 0; start < _regions.Count; start++)
+        {
+            var first = start == 0 ? 0 : _regions[start - 1].View.First + _regions[start - 1].Extent;
+            var newest = 0ul;
+            for (var end = start; end < _regions.Count; end++)
+            {
+                var candidate = _regions[end];
+                newest = Math.Max(newest, candidate.LastUsedTick);
+                if (candidate == kept || candidate.LastUsedTick > completedTick || candidate.LastUsedTick >= tick || newest > foundNewest)
+                {
+                    break;
+                }
+
+                if ((end + 1 < _regions.Count ? _regions[end + 1].View.First : capacity) - first >= records &&
+                    (found is null || newest < foundNewest || end + 1 - start < found.Length))
+                {
+                    found = [.. _regions[start..(end + 1)]];
+                    foundNewest = newest;
+                    break;
+                }
+            }
+        }
+
+        return found;
     }
 
     // The least recently used run of a view of this shape last used before tick and at or before completedTick.
