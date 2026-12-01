@@ -438,7 +438,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         foreach (var candidate in candidates)
         {
-            if (_slots.TryGet(candidate) is { } image && (image.IsGpuModified || image.Uses.RenderTarget || image.Uses.Storage))
+            if (HoldsUnmappedContents(candidate))
             {
                 return true;
             }
@@ -446,6 +446,16 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         return false;
     }
+
+    // The record workers' lookup (TryFindImageForSlice) collects its candidates in a list.
+    private bool HoldsWholeChain(in ImageRequest request, List<ResourceSlotIdentifier> candidates)
+    {
+        var range = request.Description.Data;
+        return _backing.IsBackedRange(range.Address, range.Size) || candidates.Exists(HoldsUnmappedContents);
+    }
+
+    private bool HoldsUnmappedContents(ResourceSlotIdentifier candidate) =>
+        _slots.TryGet(candidate) is { } image && (image.IsGpuModified || image.Uses.RenderTarget || image.Uses.Storage);
 
     // Uploads guest changes of an image that was found earlier.
     public void RefreshImage(ResourceSlotIdentifier imageIdentifier)
