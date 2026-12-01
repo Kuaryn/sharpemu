@@ -5,6 +5,7 @@ using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.ShaderCompiler.Resources;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -429,6 +430,94 @@ public sealed partial class GuestImageCacheTests
         var after = harness.Read(address, (int)size).Chunk(4).Select(chunk => BitConverter.ToUInt32(chunk)).ToArray();
         Assert.Equal((int)(width * height), after.Count(value => value == clear));
         Assert.Equal(after.Length - (int)(width * height), after.Count(value => value == stale));
+        harness.Shutdown();
+    }
+
+    private const uint ComparisonChainWidth = 8, ComparisonChainHeight = 4, ComparisonChainLevels = 3;
+
+    // A mip-chained float texture sampled with a depth comparison (a depth pyramid built by compute passes): the
+    // host image has a depth format, the guest bytes keep the texture's layout.
+    private static ImageRequest ComparisonChain(ulong address) =>
+        ImageRequestBuilders.Texture(
+            RegisterWords.Texture(address, GuestPixelFormat.Bits32Float, ComparisonChainWidth, ComparisonChainHeight,
+                lastLevel: ComparisonChainLevels - 1, maxMip: ComparisonChainLevels - 1),
+            new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float, DepthCompare: true)).Request;
+
+    // Every guest word of the chain is its own depth in [0, 1).
+    private static uint[] ComparisonChainWords(ulong size, uint seed) =>
+        Enumerable.Range(0, (int)(size / 4)).Select(index => BitConverter.SingleToUInt32Bits((seed + (uint)index) / 4096f)).ToArray();
+
+    private static uint[] ComparisonChainLevel(in ImageDescription layout, uint[] words, int level)
+    {
+        var mip = layout.MipLayout[level];
+        var width = Math.Max(layout.Extent.Width >> level, 1);
+        var height = Math.Max(layout.Extent.Height >> level, 1);
+        var texels = new uint[width * height];
+        for (uint y = 0; y < height; y++)
+        {
+            for (uint x = 0; x < width; x++)
+            {
+                texels[y * width + x] = words[mip.Offset / 4 + y * mip.Pitch + x];
+            }
+        }
+
+        return texels;
+    }
+
+    [Fact]
+    public void ComparisonTextureMipChain_ReadsBackInItsTextureLayout()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = ComparisonChain(address);
+        var layout = request.Description;
+        Assert.Equal(Format.D32Sfloat, layout.PixelFormat);
+        Assert.Equal(ComparisonChainLevels, layout.Resources.Levels);
+        // The linear chain keeps level 0 at its end.
+        Assert.True(layout.MipLayout[0].Offset > layout.MipLayout[1].Offset);
+        var words = ComparisonChainWords(layout.Data.Size, 1);
+        harness.Write(address, Bytes(words));
+        var imageIdentifier = harness.Acquire(ref request);
+        harness.MarkGpuWritten(imageIdentifier);
+
+        Assert.True(harness.Worker.Run(() => harness.Images.TryDownloadForTest(imageIdentifier)));
+        harness.Finish();
+
+        var after = harness.Read(address, (int)layout.Data.Size).Chunk(4).Select(chunk => BitConverter.ToUInt32(chunk)).ToArray();
+        for (var level = 0; level < ComparisonChainLevels; level++)
+        {
+            Assert.Equal(ComparisonChainLevel(layout, words, level), ComparisonChainLevel(layout, after, level));
+        }
+
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void ComparisonTextureMipChain_RefreshesFromItsTextureLayout()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = ComparisonChain(address);
+        var layout = request.Description;
+        harness.Write(address, Bytes(ComparisonChainWords(layout.Data.Size, 1)));
+        var imageIdentifier = harness.Acquire(ref request);
+
+        var words = ComparisonChainWords(layout.Data.Size, 2048);
+        harness.Write(address, Bytes(words));
+        harness.Images.InvalidateMemory(address, layout.Data.Size);
+        // The pass that writes the chain binds it as a storage image: the depth image is refreshed from the guest
+        // bytes and copied into a colour image.
+        var storage = ImageRequestBuilders.Texture(
+            RegisterWords.Texture(address, GuestPixelFormat.Bits32Float, ComparisonChainWidth, ComparisonChainHeight,
+                lastLevel: ComparisonChainLevels - 1, maxMip: ComparisonChainLevels - 1),
+            new ShaderImageShape(false, false, false, true, false, TextureNumericClass.Float)).Request;
+        var storageIdentifier = harness.Acquire(ref storage);
+        Assert.NotEqual(imageIdentifier, storageIdentifier);
+        Assert.Equal(Format.R32Sfloat, harness.Image(storageIdentifier).Backing.Format);
+
+        Assert.Equal(Bytes(ComparisonChainLevel(layout, words, 0)), harness.ReadImageBytes(harness.Image(storageIdentifier)));
         harness.Shutdown();
     }
 

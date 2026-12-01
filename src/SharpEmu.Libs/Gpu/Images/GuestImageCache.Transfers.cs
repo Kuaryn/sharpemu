@@ -249,7 +249,8 @@ public sealed unsafe partial class GuestImageCache
     private static ImageDownloadPlan PlanDownload(CachedImage image)
     {
         ref readonly var info = ref image.Description;
-        var plan = new ImageDownloadPlan { Depth = info.IsDepth };
+        // A depth image with a mip chain reads back as it uploads: in its texture layout (PlanColorTransfer).
+        var plan = new ImageDownloadPlan { Depth = info.HasDepthPlaneLayout };
         // An image of a streamed texture's resident levels does not hold the guest chain it would write back.
         if (info.Samples != 1 || image.Backing.Samples != 1 || info.FirstLevel != 0)
         {
