@@ -121,7 +121,7 @@ public sealed class GuestImageFaultTests
             var racedRequest = Color32(raced, 4);
             var racedId = harness.Acquire(ref racedRequest);
             harness.MarkGpuWritten(racedId);
-            Assert.Equal(HostPageProtection.ReadOnly, harness.Protection(raced));
+            Assert.Equal(HostPageProtection.NoAccess, harness.Protection(raced));
             var outcomes = guest.Race(2, write: true, raced + 8, slot => 0x1000UL + (ulong)slot);
             Assert.All(outcomes, outcome => Assert.True(outcome.Ok, outcome.Error));
             var landed = guest.Read(raced + 8);
@@ -167,8 +167,8 @@ public sealed class GuestImageFaultTests
             Assert.False(GuestGpuMemoryHook.TryResolveFault(FaultKind.Write, unmapped + 8));
             Assert.Equal(resolved, ResolvedCount());
 
-            // A texel obtain copies the GPU result into the buffer but the image keeps ownership:
-            // the guest reads its own copy without a fault until a scheduled readback publishes.
+            // A texel obtain copies the GPU result into the buffer without publishing it to guest memory.
+            // The guest's first read faults and sees the image's latest contents.
             var owned = harness.MapBacked(0x10000, ReadWrite);
             harness.Write(owned, Bytes(9u, 9u, 9u, 9u));
             var ownedRequest = Color32(owned, 4);
@@ -179,18 +179,23 @@ public sealed class GuestImageFaultTests
             Assert.Equal(Bytes(0x5A5A5A5Au, 0x5A5A5A5Au), harness.ReadBack(texel, texelOffset, 8));
             Assert.True(harness.Image(ownedId).IsGpuModified);
             Assert.False(harness.Cache.HasGpuDirtyBytes(owned, 16));
-            Assert.Equal(HostPageProtection.ReadOnly, harness.Protection(owned));
-            Assert.Equal(0x0000_0009_0000_0009UL, guest.Read(owned + 8));
-            Assert.Equal(resolved, ResolvedCount());
+            Assert.Equal(HostPageProtection.NoAccess, harness.Protection(owned));
+            Assert.Equal(0x0000_0009_0000_0009UL, BitConverter.ToUInt64(harness.Read(owned + 8, 8)));
+            Assert.Equal(0x5A5A5A5A5A5A5A5AUL, guest.Read(owned + 8));
+            Assert.Equal(++resolved, ResolvedCount());
+
+            // A scheduled readback publishes a later write before the next guest read.
             harness.Images.SetLinearReadback(true);
             harness.Worker.Run(() =>
             {
+                Assert.True(harness.Images.TryClearImageFromBuffer(owned, 16, 0x6B6B6B6Bu));
                 harness.Images.ScheduleReadbackForTest(ownedId);
                 harness.Images.FlushScheduledReadbacks();
             });
             harness.Finish();
-            Assert.Equal(0x5A5A5A5A5A5A5A5AUL, guest.Read(owned + 8));
-            Assert.Equal(resolved, ResolvedCount());
+            Assert.Equal(0x6B6B6B6B6B6B6B6BUL, BitConverter.ToUInt64(harness.Read(owned + 8, 8)));
+            Assert.Equal(0x6B6B6B6B6B6B6B6BUL, guest.Read(owned + 8));
+            Assert.Equal(++resolved, ResolvedCount());
 
             harness.Shutdown();
             Assert.Equal(HostPageProtection.ReadWrite, harness.Protection(address));

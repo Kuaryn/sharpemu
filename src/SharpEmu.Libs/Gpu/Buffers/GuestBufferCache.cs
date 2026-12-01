@@ -236,9 +236,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         TrySynchronizeCpuRead(address, size, GuestMemoryProfile.ReadbackSource.CpuReadSynchronization);
 
     public bool TrySynchronizeCpuRead(ulong address, ulong size, GuestMemoryProfile.ReadbackSource source) =>
-        !_tracker.MayHaveGpuDirtyPages(address, size) ||
-        !_tracker.HasGpuDirtyPages(address, size) ||
-        ReadMemoryOrAwaitShutdown(address, size, isWrite: false, source);
+        (ImageCache is not GuestImageCache images || images.SynchronizeCpuImageRead(address, size, _relay, out _)) &&
+        (!_tracker.MayHaveGpuDirtyPages(address, size) ||
+         !_tracker.HasGpuDirtyPages(address, size) ||
+         ReadMemoryOrAwaitShutdown(address, size, isWrite: false, source));
 
     // Lock-free on the GPU queue thread; see GuestPageTracker.MayHaveGpuDirtyPages.
     public bool MayHaveGpuDirtyPages(ulong address, ulong size) => _tracker.MayHaveGpuDirtyPages(address, size);
@@ -246,13 +247,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // A CPU read fault: GPU-dirty pages download through the worker first.
     public bool DownloadToCpu(ulong address, ulong size)
     {
+        var imageHandled = false;
+        if (ImageCache is GuestImageCache images && !images.SynchronizeCpuImageRead(address, size, _relay, out imageHandled))
+            return false;
         var tracked = _tracker.HasRegion(address, size);
         var dirty = tracked && _tracker.HasGpuDirtyPages(address, size);
         var completed = tracked && (!dirty || ReadMemoryOrAwaitShutdown(address, size, isWrite: false,
             GuestMemoryProfile.ReadbackSource.StoreDownload));
         if (GuestGpuMemoryHook.Traces(address, size))
             GuestGpuMemoryHook.Trace(address, size, $"buffer-read tracked={tracked} gpu_dirty={dirty} completed={completed}");
-        return completed;
+        return completed || imageHandled;
     }
 
     public void InvalidateMemory(ulong guestAddress, ulong size)

@@ -580,7 +580,7 @@ public sealed partial class GuestImageCacheTests
         harness.MarkGpuWritten(secondId);
         Assert.True(harness.Image(firstId).IsWatched);
         Assert.True(harness.Image(secondId).IsWatched);
-        Assert.Equal(HostPageProtection.ReadOnly, harness.Protection(address + 0x8000));
+        Assert.Equal(HostPageProtection.NoAccess, harness.Protection(address + 0x8000));
 
         Assert.Equal(0x01020304u, harness.ReadUInt32(address + 0x8000));
         Assert.Equal(0x11121314u, harness.ReadUInt32(address + 0x8010));

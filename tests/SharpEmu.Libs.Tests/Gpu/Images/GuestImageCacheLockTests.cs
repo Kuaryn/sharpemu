@@ -168,10 +168,10 @@ public sealed class GuestImageCacheLockTests : IClassFixture<HeadlessVulkanFixtu
         var request = Color32(address);
         var imageIdentifier = harness.Acquire(ref request);
         harness.MarkGpuWritten(imageIdentifier);
-        Assert.Equal(HostPageProtection.ReadOnly, harness.Protection(address));
+        Assert.Equal(HostPageProtection.NoAccess, harness.Protection(address));
 
         harness.Worker.Run(() => Assert.NotNull(harness.Cache.ObtainBuffer(address + 0x100, 0x4100, isWritten: false).Buffer));
-        Assert.Equal(HostPageProtection.ReadOnly, harness.Protection(address));
+        Assert.Equal(HostPageProtection.NoAccess, harness.Protection(address));
 
         // The image leaves first; the buffer watch keeps the page read-only.
         harness.Worker.Run(() => harness.ImageStore.Unregister(address, 4));

@@ -31,6 +31,7 @@ public sealed partial class GuestImageCache
         }
 
         image.Registered = true;
+        image.OnGpuWrite = ArmCpuReadWatch;
         InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
         image.RecencyEntryIndex = _recencyQueue.Insert(imageIdentifier, _collectionTick);
         image.PreviousUseTick = ulong.MaxValue;
@@ -46,6 +47,7 @@ public sealed partial class GuestImageCache
         }
 
         UnwatchImage(imageIdentifier);
+        image.OnGpuWrite = null;
         if (!ImagePageOwnerTable.TryGetPageRange(image.Description.Data.Address, image.Description.Data.Size, out var first, out var lastExclusive))
         {
             throw SubmissionScheduler.Fatal($"The registered image is outside the guest address space: address=0x{image.Description.Data.Address:X16} size=0x{image.Description.Data.Size:X}.");
@@ -375,6 +377,7 @@ public sealed partial class GuestImageCache
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageTracking);
         var image = _slots[imageIdentifier];
+        ReleaseCpuReadWatch(image);
         if (!image.IsWatched)
         {
             return;
@@ -401,6 +404,7 @@ public sealed partial class GuestImageCache
 
         var address = (begin + TrackerLayout.PageBytes) & ~(TrackerLayout.PageBytes - 1);
         var size = address - begin;
+        TrimCpuReadWatch(image, address, image.Description.Data.End);
         image.WatchBegin = address;
         if (image.WatchBegin == image.WatchEnd)
         {
@@ -424,6 +428,7 @@ public sealed partial class GuestImageCache
 
         var address = end & ~(TrackerLayout.PageBytes - 1);
         var size = end - address;
+        TrimCpuReadWatch(image, image.Description.Data.Address, address);
         image.WatchEnd = address;
         if (image.WatchBegin == image.WatchEnd)
         {
@@ -687,20 +692,20 @@ public sealed partial class GuestImageCache
     // so such an image is not published, unless a raw binding about to be written is exactly the image's
     // range. A formatted write takes the ownership of the whole images under it too, which then publish as
     // well. The buffer is obtained outside the lock; contents that cannot be copied are lost as before.
-    private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false)
+    private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false, bool includeParked = false)
     {
         var published = false;
         List<ResourceSlotIdentifier>? partlyWritten = null;
         using (var held = _lock.Hold())
         {
-            foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
+            foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: includeParked))
             {
                 var image = _slots[imageIdentifier];
                 var range = image.Description.Data;
                 var exact = exactImages && address == range.Address && size == range.Size;
                 if (image.IsGpuModified && image.Overlaps(address, size) &&
                     (wholeImages || exact || address > range.Address || address + size < range.Address + range.Size) &&
-                    image.SafeToDownload && !image.RawWriteAfterGpuWrite && !HasNewerHandedOverImage(imageIdentifier, image))
+                    image.SafeToDownload && !image.RawWriteAfterGpuWrite && !HasNewerHandedOverImage(imageIdentifier, image, includeParked))
                 {
                     (partlyWritten ??= []).Add(imageIdentifier);
                 }
@@ -734,10 +739,10 @@ public sealed partial class GuestImageCache
                 // The buffer was obtained outside the lock, which can land held writes and run completed work:
                 // the image must still be safe to download and the newest owner of its bytes.
                 if (_slots.TryGet(imageIdentifier) is { IsGpuModified: true, SafeToDownload: true, RawWriteAfterGpuWrite: false } image &&
-                    !HasNewerHandedOverImage(imageIdentifier, image) && TryDownloadImageToBuffer(image, buffer))
+                    !HasNewerHandedOverImage(imageIdentifier, image, includeParked) && TryDownloadImageToBuffer(image, buffer))
                 {
                     image.ClearGpuModified();
-                    MarkOlderOverlappingImagesOverwritten(imageIdentifier, image);
+                    MarkOlderOverlappingImagesOverwritten(imageIdentifier, image, includeParked);
                     published = true;
                 }
             }
@@ -749,10 +754,10 @@ public sealed partial class GuestImageCache
     // A newer GPU-written image over the same memory that has already handed its bytes to the buffer (or lost
     // them to a CPU write): publishing this older image would put its stale contents over them. Newer images
     // that still hold their bytes publish after this one, oldest first. The caller holds the lock.
-    private bool HasNewerHandedOverImage(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    private bool HasNewerHandedOverImage(ResourceSlotIdentifier imageIdentifier, CachedImage image, bool includeParked = false)
     {
         var range = image.Description.Data;
-        foreach (var otherIdentifier in FindImagesInRange(range.Address, range.Size, pageOverlap: false))
+        foreach (var otherIdentifier in FindImagesInRange(range.Address, range.Size, pageOverlap: false, includeParked: includeParked))
         {
             if (otherIdentifier != imageIdentifier && _slots.TryGet(otherIdentifier) is { IsGpuModified: false } other &&
                 other.DepthOwner != imageIdentifier && other.GpuWriteSequence > image.GpuWriteSequence && other.Overlaps(range.Address, range.Size))
@@ -766,10 +771,10 @@ public sealed partial class GuestImageCache
 
     // After a publish the buffer holds this image's bytes over its whole range; an older GPU-written image
     // over the same memory must not publish its contents over them later. The caller holds the lock.
-    private void MarkOlderOverlappingImagesOverwritten(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    private void MarkOlderOverlappingImagesOverwritten(ResourceSlotIdentifier imageIdentifier, CachedImage image, bool includeParked = false)
     {
         var range = image.Description.Data;
-        foreach (var otherIdentifier in FindImagesInRange(range.Address, range.Size, pageOverlap: false))
+        foreach (var otherIdentifier in FindImagesInRange(range.Address, range.Size, pageOverlap: false, includeParked: includeParked))
         {
             if (otherIdentifier != imageIdentifier && _slots.TryGet(otherIdentifier) is { IsGpuModified: true } other &&
                 other.GpuWriteSequence < image.GpuWriteSequence && other.Overlaps(range.Address, range.Size))
@@ -900,6 +905,27 @@ public sealed partial class GuestImageCache
             {
                 var image = _slots.TryGet(owners[ownerIndex]);
                 if (image is not null && !image.DepthOwner.IsValid && image.GpuOverlaps(address, size)) return true;
+            }
+        }
+        return false;
+    }
+
+    // A GPU-modified image over the range whose contents are not yet in a buffer. An image the CPU or a
+    // buffer wrote over since holds superseded contents; memory is newer.
+    private bool HasUnsynchronizedGpuImage(ulong address, ulong size)
+    {
+        if (!IsValidRange(address, size)) return false;
+        using var held = _lock.Hold();
+        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive)) return false;
+        for (var page = first; page < lastExclusive; page++)
+        {
+            var owners = _pageOwners.Find(page);
+            if (owners is null) continue;
+            for (var ownerIndex = 0; ownerIndex < owners.Count; ownerIndex++)
+            {
+                if (_slots.TryGet(owners[ownerIndex]) is { } image && !image.DepthOwner.IsValid && image.GpuOverlaps(address, size) &&
+                    !image.BufferHoldsGpuContents && !image.IsCpuDirty && !image.IsBufferModified && !image.RawWriteAfterGpuWrite)
+                    return true;
             }
         }
         return false;

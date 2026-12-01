@@ -1326,7 +1326,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         });
         harness.Finish();
         Assert.Single(harness.ImagesInRange(address, 4));
-        Assert.Equal(HostPageProtection.ReadOnly, harness.Protection(address));
+        Assert.Equal(HostPageProtection.NoAccess, harness.Protection(address));
 
         presenter.Run(() => presenter.InvokeMethod("ShutdownScheduler"));
         harness.MarkShutDown();
