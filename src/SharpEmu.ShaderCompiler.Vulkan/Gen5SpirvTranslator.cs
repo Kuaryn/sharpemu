@@ -6095,22 +6095,9 @@ public static partial class Gen5SpirvTranslator
             uint numberFormat,
             uint dataFormat)
         {
-            var widthIs32 = _module.AddInstruction(
-                SpirvOp.IEqual,
-                _boolType,
-                bitCount,
-                UInt(32));
-            var lowMask = _module.AddInstruction(
-                SpirvOp.ISub,
-                _uintType,
-                ShiftLeftLogical(UInt(1), bitCount),
-                UInt(1));
-            lowMask = _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                widthIs32,
-                UInt(uint.MaxValue),
-                lowMask);
+            var formatIsKnown = _module.TryGetConstantValue(numberFormat, out var knownFormat);
+            if (formatIsKnown && knownFormat == 0)
+                return NormalizeBufferMagnitude(raw, bitCount);
 
             var signedRaw = _module.AddInstruction(
                 SpirvOp.BitFieldSExtract,
@@ -6118,6 +6105,9 @@ public static partial class Gen5SpirvTranslator
                 Bitcast(_intType, raw),
                 UInt(0),
                 bitCount);
+            if (formatIsKnown && knownFormat == 1)
+                return DecodeNormalizedBufferComponent(raw, signedRaw, bitCount, numberFormat);
+
             var signedBits = Bitcast(_uintType, signedRaw);
             var unsignedFloat = _module.AddInstruction(
                 SpirvOp.ConvertUToF,
@@ -6128,36 +6118,6 @@ public static partial class Gen5SpirvTranslator
                 _floatType,
                 signedRaw);
 
-            var unorm = Bitcast(
-                _uintType,
-                _module.AddInstruction(
-                    SpirvOp.FDiv,
-                    _floatType,
-                    unsignedFloat,
-                    _module.AddInstruction(
-                        SpirvOp.ConvertUToF,
-                        _floatType,
-                        lowMask)));
-            var signedMaximum = ShiftRightLogical(lowMask, UInt(1));
-            var snormFloat = _module.AddInstruction(
-                SpirvOp.FDiv,
-                _floatType,
-                signedFloat,
-                _module.AddInstruction(
-                    SpirvOp.ConvertUToF,
-                    _floatType,
-                    signedMaximum));
-            snormFloat = _module.AddInstruction(
-                SpirvOp.Select,
-                _floatType,
-                _module.AddInstruction(
-                    SpirvOp.FOrdLessThan,
-                    _boolType,
-                    snormFloat,
-                    Float(-1f)),
-                Float(-1f),
-                snormFloat);
-            var snorm = Bitcast(_uintType, snormFloat);
             var uscaled = Bitcast(_uintType, unsignedFloat);
             var sscaled = Bitcast(_uintType, signedFloat);
 
@@ -6203,14 +6163,83 @@ public static partial class Gen5SpirvTranslator
                 floating);
 
             var result = raw;
-            result = SelectUInt(numberFormat, 0, unorm, result);
-            result = SelectUInt(numberFormat, 1, snorm, result);
             result = SelectUInt(numberFormat, 2, uscaled, result);
             result = SelectUInt(numberFormat, 3, sscaled, result);
             result = SelectUInt(numberFormat, 4, raw, result);
             result = SelectUInt(numberFormat, 5, signedBits, result);
             result = SelectUInt(numberFormat, 7, floating, result);
-            return result;
+            if (formatIsKnown) return result;
+
+            var normalized = DecodeNormalizedBufferComponent(raw, signedRaw, bitCount, numberFormat);
+            var isNormalized = _module.AddInstruction(SpirvOp.ULessThanEqual, _boolType, numberFormat, UInt(1));
+            return _module.AddInstruction(SpirvOp.Select, _uintType, isNormalized, normalized, result);
+        }
+
+        private uint DecodeNormalizedBufferComponent(uint raw, uint signedRaw, uint bitCount, uint numberFormat)
+        {
+            var signedWidth = _module.AddInstruction(SpirvOp.ISub, _uintType, bitCount, UInt(1));
+            // Clamp the extra negative SNORM code before taking its magnitude.
+            var minimum = _module.AddInstruction(SpirvOp.ISub, _uintType,
+                UInt(1), ShiftLeftLogical(UInt(1), signedWidth));
+            var clamped = Ext(42, _intType, signedRaw, Bitcast(_intType, minimum)); // SMax
+            var magnitude = Bitcast(_uintType, Ext(5, _intType, clamped)); // SAbs
+            var sign = BitwiseAnd(Bitcast(_uintType, signedRaw), UInt(0x8000_0000));
+
+            // A runtime descriptor shares the same magnitude conversion between UNORM and SNORM.
+            var isSigned = _module.AddInstruction(SpirvOp.IEqual, _boolType, numberFormat, UInt(1));
+            magnitude = _module.AddInstruction(SpirvOp.Select, _uintType, isSigned, magnitude, raw);
+            var width = _module.AddInstruction(SpirvOp.Select, _uintType, isSigned, signedWidth, bitCount);
+            sign = _module.AddInstruction(SpirvOp.Select, _uintType, isSigned, sign, UInt(0));
+            return BitwiseOr(NormalizeBufferMagnitude(magnitude, width), sign);
+        }
+
+        // n/(2^width - 1) repeats the width-bit pattern n after the binary point.
+        // Assemble its leading 24 bits and guard bit in integer arithmetic. A nonintegral
+        // quotient has an odd reduced denominator, so it cannot lie on a binary midpoint.
+        // This also keeps the conversion independent of the driver's floating-point lowering.
+        // When n is the maximum, the repeating ones round up to exactly 1.0.
+        private uint NormalizeBufferMagnitude(uint magnitude, uint width)
+        {
+            var widthIsKnown = _module.TryGetConstantValue(width, out var knownWidth);
+            if (widthIsKnown && knownWidth == 1)
+                return _module.AddInstruction(SpirvOp.IMul, _uintType, magnitude, UInt(0x3F80_0000));
+
+            // Tile one- and two-bit patterns to eight bits. The other normalized widths
+            // are at least seven bits, so four copies always cover the guard bit.
+            if (widthIsKnown && knownWidth == 2)
+            {
+                magnitude = _module.AddInstruction(SpirvOp.IMul, _uintType, magnitude, UInt(0x55));
+                width = UInt(8);
+                knownWidth = 8;
+            }
+            else if (!widthIsKnown)
+            {
+                var isNarrow = _module.AddInstruction(SpirvOp.ULessThanEqual, _boolType, width, UInt(2));
+                var multiplier = SelectUInt(width, 1, UInt(0xFF), UInt(0x55));
+                var tiled = _module.AddInstruction(SpirvOp.IMul, _uintType, magnitude, multiplier);
+                magnitude = _module.AddInstruction(SpirvOp.Select, _uintType, isNarrow, tiled, magnitude);
+                width = _module.AddInstruction(SpirvOp.Select, _uintType, isNarrow, UInt(8), width);
+            }
+
+            // For zero FindUMsb returns -1, the shift helper masks the count, and the result is selected below.
+            var msb = Ext(75, _uintType, magnitude); // FindUMsb
+            var aligned = ShiftLeftLogical(magnitude, _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(31), msb));
+            // Clamping a shift to 31 only adds bits below the guard bit (bit 7).
+            var repeatShift = widthIsKnown ? UInt(Math.Min(knownWidth, 31)) : Ext(38, _uintType, width, UInt(31));
+            var pattern = BitwiseOr(aligned, ShiftRightLogical(aligned, repeatShift));
+            if (!widthIsKnown || knownWidth <= 12)
+            {
+                var pairShift = widthIsKnown ? UInt(knownWidth * 2) : Ext(38, _uintType, IAdd(width, width), UInt(31));
+                pattern = BitwiseOr(pattern, ShiftRightLogical(pattern, pairShift));
+            }
+
+            var fraction = BitwiseAnd(pattern, UInt(0x7FFF_FFFF));
+            var rounded = ShiftRightLogical(IAdd(fraction, UInt(0x80)), UInt(8));
+            // The leading one is at binary exponent (msb - width).
+            var bias = _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(127), width);
+            var exponent = ShiftLeftLogical(IAdd(bias, msb), UInt(23));
+            var isZero = _module.AddInstruction(SpirvOp.IEqual, _boolType, magnitude, UInt(0));
+            return _module.AddInstruction(SpirvOp.Select, _uintType, isZero, UInt(0), IAdd(exponent, rounded));
         }
 
         private uint DecodeUnsignedMiniFloat(uint raw, uint bitCount)

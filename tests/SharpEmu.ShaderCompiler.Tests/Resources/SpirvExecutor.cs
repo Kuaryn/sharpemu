@@ -1,12 +1,13 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
 using System.Text;
 using SharpEmu.ShaderCompiler.Vulkan;
 
 namespace SharpEmu.ShaderCompiler.Tests.Resources;
 
-// Runs one invocation of an emitted compute module over integer data, so a test can check
+// Runs one invocation of an emitted compute module, so a test can check
 // what the shader computes instead of how the translator spelled it. Anything outside that
 // subset throws. Memory reached through OpConvertUToPtr is the test's guest memory, and the
 // page table maps every page but the null page onto itself.
@@ -31,6 +32,7 @@ internal sealed class SpirvExecutor
     private readonly Dictionary<uint, Function> _functions = [];
     private readonly Dictionary<uint, string> _names = [];
     private readonly uint _entry;
+    private readonly uint _glsl;
     private Dictionary<string, ulong> _state = [];
     private Func<ulong, uint> _read = _ => 0;
     private Action<ulong, uint> _write = (_, _) => { };
@@ -72,6 +74,7 @@ internal sealed class SpirvExecutor
             switch (op)
             {
                 case SpirvOp.EntryPoint: _entry = w[2]; break;
+                case SpirvOp.ExtInstImport when Text(w, 2) == "GLSL.std.450": _glsl = w[1]; break;
                 case SpirvOp.Name: _names[w[1]] = Text(w, 2); break;
                 case SpirvOp.TypeBool: _types[w[1]] = new TypeInfo(Kind.Scalar, 1); break;
                 case SpirvOp.TypeInt or SpirvOp.TypeFloat: _types[w[1]] = new TypeInfo(Kind.Scalar, (int)w[2]); break;
@@ -109,6 +112,9 @@ internal sealed class SpirvExecutor
     // Pages, besides the null page, that the page table leaves unmapped.
     public IReadOnlySet<ulong>? UnmappedPages { get; init; }
 
+    // Models the fp32 division lowering seen on NVIDIA for normalized buffer loads.
+    public bool UseReciprocalForFloatDivision { get; init; }
+
     // A word of a named global variable after Run, by access path.
     public ulong ReadVariable(string name, string path) =>
         _state.GetValueOrDefault(Key(_variables.Values.Single(variable => variable.Name == name) with { Path = path }));
@@ -117,14 +123,24 @@ internal sealed class SpirvExecutor
     {
         _read = read;
         _write = write;
+        Reset();
+        Call(_functions[_entry], []);
+    }
+
+    public object? RunFunction(string name, params object[] arguments)
+    {
+        Reset();
+        return Call(_functions[_names.Single(entry => entry.Value == name).Key], arguments);
+    }
+
+    private void Reset()
+    {
         _state = [];
         _steps = 0;
         foreach (var (id, value) in _initializers)
         {
             StoreValue(_variables[id], value);
         }
-
-        Call(_functions[_entry], []);
     }
 
     private object? Call(Function function, object[] arguments)
@@ -207,6 +223,7 @@ internal sealed class SpirvExecutor
     {
         var type = _types[w[1]];
         ulong Arg(int index) => Scalar(values, w[index]);
+        float FloatArg(int index) => BitConverter.UInt32BitsToSingle((uint)Arg(index));
         ulong Mask(ulong value) => type.Bits is 0 or 64 ? value : value & ((1ul << type.Bits) - 1);
         long Signed(int index)
         {
@@ -223,6 +240,26 @@ internal sealed class SpirvExecutor
             case SpirvOp.CopyObject or SpirvOp.Bitcast: return Value(values, w[3]);
             case SpirvOp.UConvert: return Mask(Arg(3));
             case SpirvOp.SConvert: return Mask(unchecked((ulong)Signed(3)));
+            case SpirvOp.ConvertUToF: return (ulong)BitConverter.SingleToUInt32Bits(Arg(3));
+            case SpirvOp.ConvertSToF: return (ulong)BitConverter.SingleToUInt32Bits(Signed(3));
+            case SpirvOp.FDiv: return (ulong)BitConverter.SingleToUInt32Bits(UseReciprocalForFloatDivision
+                ? FloatArg(3) * (1f / FloatArg(4)) : FloatArg(3) / FloatArg(4));
+            case SpirvOp.FMul: return (ulong)BitConverter.SingleToUInt32Bits(FloatArg(3) * FloatArg(4));
+            case SpirvOp.FOrdLessThan: return Bool(FloatArg(3) < FloatArg(4));
+            case SpirvOp.ExtInst when w[3] == _glsl:
+                return w[4] switch
+                {
+                    5 => Mask(unchecked((ulong)Math.Abs(Signed(5)))),
+                    38 => Math.Min(Arg(5), Arg(6)),
+                    42 => Mask(unchecked((ulong)Math.Max(Signed(5), Signed(6)))),
+                    62 => new object[]
+                    {
+                        (ulong)BitConverter.SingleToUInt32Bits((float)BitConverter.UInt16BitsToHalf((ushort)Arg(5))),
+                        (ulong)BitConverter.SingleToUInt32Bits((float)BitConverter.UInt16BitsToHalf((ushort)(Arg(5) >> 16))),
+                    },
+                    75 => Arg(5) == 0 ? Mask(ulong.MaxValue) : (ulong)BitOperations.Log2(Arg(5)),
+                    _ => throw new NotSupportedException($"GLSL.std.450 instruction {w[4]}"),
+                };
             case SpirvOp.SNegate: return Mask(unchecked(0 - Arg(3)));
             case SpirvOp.IAdd: return Mask(unchecked(Arg(3) + Arg(4)));
             case SpirvOp.ISub: return Mask(unchecked(Arg(3) - Arg(4)));
@@ -238,7 +275,9 @@ internal sealed class SpirvExecutor
             case SpirvOp.ShiftRightArithmetic: return Mask(unchecked((ulong)(Signed(3) >> (int)Arg(4))));
             case SpirvOp.BitFieldUExtract: return Mask((Arg(3) >> (int)Arg(4)) & ((1ul << (int)Arg(5)) - 1));
             case SpirvOp.BitFieldSExtract:
-                var shift = 64 - (int)Arg(5);
+                var count = (int)Arg(5);
+                if (count == 0) return 0ul;
+                var shift = 64 - count;
                 return Mask(unchecked((ulong)((long)((Arg(3) >> (int)Arg(4)) << shift) >> shift)));
             case SpirvOp.IEqual or SpirvOp.LogicalEqual: return Bool(Arg(3) == Arg(4));
             case SpirvOp.INotEqual or SpirvOp.LogicalNotEqual: return Bool(Arg(3) != Arg(4));
