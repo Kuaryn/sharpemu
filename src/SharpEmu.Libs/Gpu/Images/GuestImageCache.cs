@@ -772,6 +772,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                     new SurfaceMetadata { Kind = SurfaceMetadataKind.HTile, ClearMask = image.Description.HtileClearMask });
             }
             metadata.RangeSize = Math.Max(metadata.RangeSize, request.Description.Metadata.Range.Size);
+            metadata.HasStencil = request.Description.HasStencil;
             image.MetadataRegistration = metadata;
         }
 
