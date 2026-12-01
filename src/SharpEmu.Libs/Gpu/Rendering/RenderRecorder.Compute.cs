@@ -441,12 +441,14 @@ internal sealed partial class RenderRecorder
     }
 
     // AGC clears a depth surface's HTile with a kernel that reads it and stores it back masked with constants (Ghost of
-    // Yotei's water shadow maps, cs 0xB25B01FF1361E795). Such a kernel touches one buffer and nothing else; it still runs,
-    // and the host records the clear for the next bind of the depth target when the buffer covers a registered HTile.
+    // Yotei's water shadow maps, cs 0xB25B01FF1361E795, and one page of its 128x128x256 sun shadow page pool). Such a kernel
+    // touches one buffer and nothing else; it still runs, and the host records the clear for the next bind of the depth
+    // target when the buffer covers a registered HTile or whole layers of a layered one (then the buffer starts inside the
+    // HTile, so the host decides, not IsMetadata).
     private void RecordHtileRewrite(MetadataBufferProbe[] probes, bool hasExclusiveOr, ShaderProgramInfo program)
     {
         if (hasExclusiveOr || probes is not [{ Written: true, Read: true } probe] || program.Images.Length != 0 ||
-            program.SamplerCount != 0 || program.UsesDeviceAddresses || !_host.IsMetadata(probe.Address))
+            program.SamplerCount != 0 || program.UsesDeviceAddresses)
         {
             return;
         }

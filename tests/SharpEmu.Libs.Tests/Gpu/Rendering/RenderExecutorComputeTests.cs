@@ -614,6 +614,21 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertDispatched(4, 1, 1);
     }
 
+    // A rewrite of one layer's slice of a layered HTile starts inside the HTile, at an address that is not a registered
+    // metadata base; the host decides whether it covers whole layers (shadow page pool).
+    [Fact]
+    public void MetadataClear_HandsAnHtileLayerRewriteToTheHost()
+    {
+        const ulong layerSlice = MetadataAddress + 0x8000;
+        _host.MetadataAddresses.Add(MetadataAddress);
+        var readWrite = new BufferResourceInfo(true, true, false, false, false, 4);
+        _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [readWrite]), buffers: [BufferDescriptor(layerSlice, 4, 16)]));
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+
+        Assert.Contains($"clear_rewritten_htile {layerSlice:X} 40", _host.Calls);
+        AssertDispatched(4, 1, 1);
+    }
+
     [Fact]
     public void MetadataClear_TakesNoRewriteThatAlsoWritesAnotherBuffer()
     {

@@ -1949,7 +1949,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (_worker)
             {
-                return _imageCache.PeekSurfaceMetadataKind(address) == SurfaceMetadataKind.HTile ? throw Serial("htile rewrite clear") : false;
+                return _imageCache.IsRewrittenHtileClear(address, size) ? throw Serial("htile rewrite clear") : false;
             }
 
             EnsureBatchedGuestCommands();

@@ -64,4 +64,6 @@ public sealed class SurfaceMetadata
     public bool HasDepthClearValue;
     // HTile: the surface of the last depth-target bind has a stencil plane.
     public bool HasStencil;
+    // HTile: the layer count of the surface of the last depth-target bind (its HTile holds one equal slice per layer).
+    public uint Layers = 1;
 }

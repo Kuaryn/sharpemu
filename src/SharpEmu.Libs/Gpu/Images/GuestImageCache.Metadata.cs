@@ -636,8 +636,10 @@ public sealed partial class GuestImageCache
 
     // A dispatch read and rewrote these bytes in place. Over the whole HTile of a depth surface without stencil that is a
     // clear (AGC clears the HTile of Ghost of Yotei's water shadow maps so): the cache keeps no per-tile HTile state, so it
-    // records the clear for the next depth-target bind as a write-only clear does. A rewrite of part of the HTile (one layer
-    // of several) is not taken, nor one of a surface with stencil, which may keep the depth and clear the stencil only.
+    // records the clear for the next depth-target bind as a write-only clear does. Over whole layers of a layered surface's
+    // HTile it clears those layers only (Ghost of Yotei clears one page of its 128x128x256 sun shadow page pool before it
+    // draws the page again). Any other part of the HTile is not taken, nor a surface with stencil, which may keep the depth
+    // and clear the stencil only.
     public bool ClearRewrittenHtile(ulong address, ulong size)
     {
         if (SubmissionScheduler.ReadOnlyThread)
@@ -646,16 +648,86 @@ public sealed partial class GuestImageCache
         }
 
         using var held = _lock.Hold();
-        if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Invalidated || found.Kind != SurfaceMetadataKind.HTile ||
-            found.HasStencil || found.RangeSize == 0 || size < found.RangeSize)
+        if (_surfaceMetadata.TryGetValue(address, out var found) && !found.Invalidated && found.Kind == SurfaceMetadataKind.HTile &&
+            !found.HasStencil && found.RangeSize != 0 && size >= found.RangeSize)
+        {
+            RecordMetadataEvent("htile-rewrite-clear", address, size);
+            found.ClearMask = uint.MaxValue;
+            NoteMetadataChange(address, clearOnly: true);
+            return true;
+        }
+
+        if (!TryFindRewrittenHtileLayers(address, size, out var start, out var layered, out var firstLayer, out var layerCount))
         {
             return false;
         }
 
-        RecordMetadataEvent("htile-rewrite-clear", address, size);
-        found.ClearMask = uint.MaxValue;
-        NoteMetadataChange(address, clearOnly: true);
+        RecordMetadataEvent("htile-rewrite-clear-layers", start, size);
+        for (var layer = firstLayer; layer < firstLayer + layerCount; layer++)
+        {
+            layered.SetSliceClear(layer, true);
+        }
+
+        NoteMetadataChange(start, clearOnly: true);
         return true;
+    }
+
+    // Whether ClearRewrittenHtile would take a rewrite of these bytes (render workers hand such a dispatch to the serial
+    // recorder instead of dropping the clear).
+    public bool IsRewrittenHtileClear(ulong address, ulong size)
+    {
+        using var held = _lock.Read();
+        if (_surfaceMetadata.TryGetValue(address, out var found) && !found.Invalidated && found.Kind == SurfaceMetadataKind.HTile)
+        {
+            return true;
+        }
+
+        return TryFindRewrittenHtileLayers(address, size, out _, out _, out _, out _);
+    }
+
+    // The layers of a registered layered HTile (no stencil) that [address, address + size) covers exactly: HTile layers are
+    // equal consecutive slices of the registered range (layer size = RangeSize / Layers).
+    private bool TryFindRewrittenHtileLayers(ulong address, ulong size, out ulong start, out SurfaceMetadata found,
+        out uint firstLayer, out uint layerCount)
+    {
+        start = 0;
+        found = null!;
+        firstLayer = layerCount = 0;
+        if (size == 0 || address > ulong.MaxValue - size)
+        {
+            return false;
+        }
+
+        for (var index = FirstPossibleMetadataOverlap(address); index < _surfaceMetadata.Count; index++)
+        {
+            var key = _surfaceMetadata.GetKeyAtIndex(index);
+            if (key > address)
+            {
+                break;
+            }
+
+            var metadata = _surfaceMetadata.GetValueAtIndex(index);
+            if (metadata.Invalidated || metadata.Kind != SurfaceMetadataKind.HTile || metadata.HasStencil || metadata.Layers < 2 ||
+                metadata.RangeSize == 0 || metadata.RangeSize % metadata.Layers != 0)
+            {
+                continue;
+            }
+
+            var layerSize = metadata.RangeSize / metadata.Layers;
+            var offset = address - key;
+            if (offset >= metadata.RangeSize || size > metadata.RangeSize - offset || offset % layerSize != 0 || size % layerSize != 0)
+            {
+                continue;
+            }
+
+            start = key;
+            found = metadata;
+            firstLayer = (uint)(offset / layerSize);
+            layerCount = (uint)(size / layerSize);
+            return true;
+        }
+
+        return false;
     }
 
     public bool TryAbsorbDccFill(ulong address, ulong size, uint fillValue)

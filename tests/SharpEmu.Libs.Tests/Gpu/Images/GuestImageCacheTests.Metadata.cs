@@ -63,6 +63,36 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // Ghost of Yotei keeps its sun shadow pages in one D32 128x128x256 array and clears a page by rewriting that layer's
+    // slice of the HTile before drawing the page with a load. The rewrite clears exactly the layers it covers; a part of
+    // a layer is not taken.
+    [Fact]
+    public void RewrittenHtile_ClearsTheWholeLayersItCovers()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var depth = LinearRequest(address + 0x4000, 16, Format.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 4, 4, 1);
+        depth = AsDepthTarget(depth, Format.D32Sfloat);
+        depth.Description.Metadata.Kind = MetadataKind.Htile;
+        depth.Description.Metadata.Range = new GuestSpan(metadataAddress, 0x400);
+        depth.Description.HtileClearMask = 0;
+        var depthIdentifier = harness.Acquire(ref depth);
+        harness.Worker.Run(() => harness.Images.AcquireDepthTargetView(depthIdentifier, depth));
+
+        Assert.False(harness.Images.ClearRewrittenHtile(metadataAddress + 0x200, 0x80));
+        Assert.False(harness.Images.ClearRewrittenHtile(metadataAddress + 0x180, 0x100));
+        Assert.False(harness.Images.IsMetadataCleared(metadataAddress, 2));
+        Assert.True(harness.Images.IsRewrittenHtileClear(metadataAddress + 0x200, 0x100));
+        Assert.True(harness.Images.ClearRewrittenHtile(metadataAddress + 0x200, 0x100));
+        Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 2));
+        Assert.False(harness.Images.IsMetadataCleared(metadataAddress, 1));
+        Assert.False(harness.Images.IsMetadataCleared(metadataAddress, 3));
+        harness.Shutdown();
+    }
+
     [Theory]
     [InlineData(0x10000ul)]
     [InlineData(0x200000ul)]
