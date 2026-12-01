@@ -1519,6 +1519,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"request={requestId} addr=0x{displayBuffer.Address:X16} " +
                     $"size={extent.Width}x{extent.Height}");
                 IndexedDrawTrace.OnFlip(version);
+                _imageCache.NoteCpuReadFlip();
                 VisibilityResultTrace.OnFlip(version);
                 RenderDocCapture.OnGuestFlipBoundary(version);
                 VideoOutExports.TraceGpuFlip(_guestMemory, handle, index, flipMode, flipArg, displayBuffer.Address, VideoOutExports.GetFlipEventCount(requestId));

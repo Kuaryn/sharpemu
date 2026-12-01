@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Scheduling;
 
@@ -8,14 +9,83 @@ namespace SharpEmu.Libs.Gpu.Images;
 
 public sealed partial class GuestImageCache
 {
-    private long _cpuImageFirstReads;
-    private long _depthCopyReadbacksScheduled;
+    private long _cpuImageReadFrame;
+    private readonly Dictionary<ulong, CpuReadFrameWrites> _cpuReadFrameWrites = new();
+
+    private sealed class CpuReadFrameWrites
+    {
+        public long Frame = -1;
+        public int Writes;
+        public int LastWrites;
+    }
+
+    // A guest read that lands part way through an image's writes of this frame waits at most this long in all, and stops
+    // waiting when no write arrives for the stall limit (the rest of the frame has not been submitted yet).
+    internal static long CpuReadWaitLimit = Stopwatch.Frequency * 4 / 1000;
+    internal static long CpuReadStallLimit = Stopwatch.Frequency / 1000;
+
+    // The render thread reached a guest flip.
+    internal void NoteCpuReadFlip() => Interlocked.Increment(ref _cpuImageReadFrame);
+
+    // Ghost of Yotei rebuilds a Hi-Z pyramid with a run of GPU writes (level 0 from the depth buffer, then the mips) in
+    // every other frame, and its culling thread reads the pyramid while the render thread is part way through the run.
+    // The cache recreates those images, so the writes are counted per guest address, for the addresses guests read.
+    private void CountCpuReadFrameWrite(ulong address)
+    {
+        var frame = Volatile.Read(ref _cpuImageReadFrame);
+        lock (_cpuReadFrameWrites)
+        {
+            if (!_cpuReadFrameWrites.TryGetValue(address, out var entry)) return;
+            if (entry.Frame != frame) (entry.LastWrites, entry.Writes, entry.Frame) = (entry.Writes, 0, frame);
+            entry.Writes++;
+        }
+    }
+
+    // A read that arrives part way through an address's writes of this frame would publish a half-built pyramid (new
+    // level 0 with older mips), and the title culls with it. Wait until the render thread has recorded as many writes of
+    // the address as in its last written frame; a read before the frame's first write or after its last does not wait.
+    private void WaitForCpuReadFrameWrites(List<ulong> addresses)
+    {
+        long started = 0, progressed = 0;
+        var seen = -1;
+        for (var spin = new SpinWait(); ; spin.SpinOnce(sleep1Threshold: -1))
+        {
+            var frame = Volatile.Read(ref _cpuImageReadFrame);
+            var writes = 0;
+            var partial = false;
+            lock (_cpuReadFrameWrites)
+            {
+                foreach (var address in addresses)
+                {
+                    if (!_cpuReadFrameWrites.TryGetValue(address, out var entry))
+                    {
+                        if (_cpuReadFrameWrites.Count >= 64) _cpuReadFrameWrites.Clear();
+                        _cpuReadFrameWrites[address] = new CpuReadFrameWrites();
+                        continue;
+                    }
+
+                    writes += entry.Writes;
+                    partial |= entry.Frame == frame && entry.Writes < entry.LastWrites;
+                }
+            }
+
+            var now = Stopwatch.GetTimestamp();
+            if (!partial || (started != 0 && (now - started >= CpuReadWaitLimit || now - progressed >= CpuReadStallLimit)))
+            {
+                return;
+            }
+
+            if (started == 0) started = progressed = now;
+            if (writes != seen) (seen, progressed) = (writes, now);
+        }
+    }
 
     // GPU writes already run under the cache lock. Keep the normal write watch separate so releasing
     // a read watch never loses CPU-write invalidation. Unsupported layouts retain the baseline behavior.
     private void ArmCpuReadWatch(CachedImage image)
     {
         var range = image.Description.Data;
+        CountCpuReadFrameWrite(range.Address);
         if (image.CpuReadWatch == range) return;
         ReleaseCpuReadWatch(image);
         if (!image.Registered || image.DepthOwner.IsValid || ImageDescription.IsEmptyRange(range) ||
@@ -67,12 +137,15 @@ public sealed partial class GuestImageCache
     {
         handled = false;
         if (!_pageOwners.MayHaveOwners(address, size)) return true;
+        List<ulong>? watched = null;
         using (var held = _lock.Hold())
         {
             foreach (var id in FindImagesInRange(address, size, pageOverlap: true, includeParked: true))
-                if (_slots[id].CpuReadWatch.Size != 0) { handled = true; break; }
+                if (_slots[id].CpuReadWatch.Size != 0) (watched ??= []).Add(_slots[id].Description.Data.Address);
         }
-        if (!handled) return true;
+        if (watched is null) return true;
+        handled = true;
+        if (!relay.IsGpuQueueThread) WaitForCpuReadFrameWrites(watched);
         return relay.TryRunOnGpuQueue(() => SynchronizeCpuImageReadOnGpu(address, size));
     }
 
@@ -94,7 +167,6 @@ public sealed partial class GuestImageCache
 
             if (needsPublication)
             {
-                NoteCpuReadSync("read_before_publication", image, ref _cpuImageFirstReads);
                 // Use the existing alias/ownership rules, then wait for those buffer bytes. Synchronize
                 // the whole image before releasing its whole watch, including reads of padding pages.
                 PublishPartlyWrittenImages(range.Address, range.Size, wholeImages: true, includeParked: true);
@@ -108,16 +180,5 @@ public sealed partial class GuestImageCache
 
             using (var held = _lock.Hold()) ReleaseCpuReadWatch(image);
         }
-    }
-
-    private void NoteCpuReadSync(string hazard, CachedImage image, ref long counter)
-    {
-        var count = Interlocked.Increment(ref counter);
-        if (!SharpEmu.Libs.VideoOut.RenderPhaseProfile.Enabled || (count > 16 && (count & (count - 1)) != 0)) return;
-        Console.Error.WriteLine($"[PERF][IMAGE_READ_SYNC] hazard={hazard} count={count} " +
-            $"address=0x{image.Description.Data.Address:X} size=0x{image.Description.Data.Size:X} " +
-            $"format={image.Description.PixelFormat} tiled={image.Description.IsTiled} depth={image.Description.IsDepth} " +
-            $"extent={image.Description.Extent.Width}x{image.Description.Extent.Height} levels={image.Description.Resources.Levels} " +
-            $"write_seq={image.GpuWriteSequence} published_seq={Volatile.Read(ref image.CpuReadPublishedSequence)} tick={_scheduler.CurrentTick}");
     }
 }

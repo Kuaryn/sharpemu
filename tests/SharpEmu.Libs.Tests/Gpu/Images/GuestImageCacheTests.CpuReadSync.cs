@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
@@ -160,5 +161,45 @@ public sealed partial class GuestImageCacheTests
         harness.Gpu.Unregister(address, 0x10000);
         Assert.True(harness.Gpu.Pages.Allows(address, FaultKind.Read));
         harness.Shutdown();
+    }
+
+    // Ghost of Yotei's culling thread reads a Hi-Z pyramid while the render thread is part way through that frame's rebuild
+    // (level 0, then the mips). Publishing at the read gave the title a half-built pyramid; the read waits for the frame's
+    // remaining writes to that address.
+    [Fact]
+    public void CpuImageRead_ReadPartWayThroughTheFramesWritesGetsTheCompleteImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        var (waitLimit, stallLimit) = (GuestImageCache.CpuReadWaitLimit, GuestImageCache.CpuReadStallLimit);
+        GuestImageCache.CpuReadWaitLimit = GuestImageCache.CpuReadStallLimit = Stopwatch.Frequency * 5;
+        try
+        {
+            using var harness = new CacheHarness(_vulkan);
+            var address = harness.MapBacked(0x10000, ReadWrite);
+            var request = CpuReadSyncDepth(address);
+            harness.Acquire(ref request);
+            void Write(uint value) => harness.Worker.Run(() => Assert.True(harness.Images.TryClearImageFromBuffer(address, 4, value)));
+
+            Write(0x3E000000);
+            Assert.True(harness.ReadFault(address));
+            harness.Images.NoteCpuReadFlip();
+            Write(0x3E800000);
+            Write(0x3F000000);
+            harness.Images.NoteCpuReadFlip();
+            Write(0x3F400000);
+            var read = Task.Run(() =>
+            {
+                Assert.True(harness.ReadFault(address));
+                return harness.ReadUInt32(address);
+            });
+            Thread.Sleep(200);
+            Write(0x3F800000);
+            Assert.Equal(0x3F800000u, read.Result);
+            harness.Shutdown();
+        }
+        finally
+        {
+            (GuestImageCache.CpuReadWaitLimit, GuestImageCache.CpuReadStallLimit) = (waitLimit, stallLimit);
+        }
     }
 }
