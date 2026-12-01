@@ -1572,6 +1572,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.PositionZ);
         writer.Write(info.PositionW);
         writer.Write(info.FrontFace);
+        writer.Write(info.FrontFaceAllBits);
         writer.Write(info.NoPerspective);
         writer.Write(info.KillEnable);
         writer.Write(info.DepthExportEnable);
@@ -1647,6 +1648,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                 PositionZ = reader.ReadBoolean(),
                 PositionW = reader.ReadBoolean(),
                 FrontFace = reader.ReadBoolean(),
+                FrontFaceAllBits = reader.ReadBoolean(),
                 NoPerspective = reader.ReadBoolean(),
                 KillEnable = reader.ReadBoolean(),
                 DepthExportEnable = reader.ReadBoolean(),
@@ -1973,6 +1975,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.PositionZ);
         writer.Write(info.PositionW);
         writer.Write(info.FrontFace);
+        writer.Write(info.FrontFaceAllBits);
         writer.Write(info.NoPerspective);
         writer.Write(info.KillEnable);
         writer.Write(info.DepthExportEnable);
@@ -1999,6 +2002,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         PositionZ = reader.ReadBoolean(),
         PositionW = reader.ReadBoolean(),
         FrontFace = reader.ReadBoolean(),
+        FrontFaceAllBits = reader.ReadBoolean(),
         NoPerspective = reader.ReadBoolean(),
         KillEnable = reader.ReadBoolean(),
         DepthExportEnable = reader.ReadBoolean(),

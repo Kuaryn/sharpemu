@@ -99,6 +99,27 @@ public sealed class ProgramInputDependenciesTests : IDisposable
         Assert.False(StaticKey(first).SequenceEqual(StaticKey(second)));
     }
 
+    // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS decides what a back face reads (zero or negative), so it keys the program
+    // that reads FRONT_FACE and nothing else.
+    [Theory]
+    [InlineData(0x1000u, true)]
+    [InlineData(0x0002u, false)]
+    public void FrontFaceAllBitsKeysOnlyProgramsThatReadFrontFace(uint inputs, bool keyed)
+    {
+        var live = Banks();
+        live.ShaderInterfaceForWrite.PixelInputEnable = live.ShaderInterfaceForWrite.PixelInputAddress = inputs;
+        var before = live.Snapshot();
+        live.ShaderInterfaceForWrite.BarycentricControl = 1u << 8;
+        var after = live.Snapshot();
+
+        var shader = Shader();
+        var first = ResolvePixel(before, shader);
+        var second = ResolvePixel(after, shader);
+        Assert.False(first.FrontFaceAllBits);
+        Assert.Equal(keyed, second.FrontFaceAllBits);
+        Assert.Equal(keyed, !StaticKey(first).SequenceEqual(StaticKey(second)));
+    }
+
     [Fact]
     public void RepeatedCaptureRequiresEveryReadablePacketAndNoStaleKeys()
     {

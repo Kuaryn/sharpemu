@@ -2336,6 +2336,7 @@ internal sealed partial class ShaderProgramCache
             PixelDepthExportEnable = info.DepthExportEnable,
             PixelEarlyDepth = info.EarlyDepth,
             PixelInputEnable = options.PixelInputEnable,
+            PixelFrontFaceAllBits = info.FrontFaceAllBits,
             PixelCustomInterpolationMask = info.CustomInterpolationMask,
             SupportsPerVertexPixelInputs = host.PerVertexPixelInputsSupported,
             PixelInputAddress = options.PixelInputAddress,

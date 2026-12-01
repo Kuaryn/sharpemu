@@ -178,10 +178,13 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
-        // Front facing reads as 1.0f and back facing as 0, which satisfies both the float greater-than
-        // and the integer not-equal tests compilers emit for it.
+        // Front facing reads as 1.0f. With SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS back facing reads as 0, for
+        // the integer zero tests compilers emit then; without it only the sign tells the faces apart, so back
+        // facing reads as -1.0f: programs multiply a two-sided normal by the register, and 0 zeroed it
+        // (Ghost of Yotei's leaves: normalize(0) gave NaN, black specks through the temporal upscaler).
         private uint LoadFrontFaceInput() => _module.AddInstruction(
-            SpirvOp.Select, _uintType, Load(_boolType, _frontFacingInput), UInt(0x3F800000u), UInt(0));
+            SpirvOp.Select, _uintType, Load(_boolType, _frontFacingInput), UInt(0x3F800000u),
+            UInt(_request.PixelFrontFaceAllBits ? 0u : 0xBF800000u));
 
         // ANCILLARY stores the render-target layer in bits 16 through 26.
         private uint LoadAncillaryInput() =>

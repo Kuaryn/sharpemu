@@ -321,6 +321,9 @@ public sealed class PixelInputInfo
     public bool PositionZ { get; init; }
     public bool PositionW { get; init; }
     public bool FrontFace { get; init; }
+    // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS for a program that reads FRONT_FACE: set, the register is nonzero for a
+    // front face and zero for a back face; clear, only its sign tells them apart, and programs multiply by it.
+    public bool FrontFaceAllBits { get; init; }
     public bool NoPerspective { get; init; }
     public bool KillEnable { get; init; }
     public bool DepthExportEnable { get; init; }

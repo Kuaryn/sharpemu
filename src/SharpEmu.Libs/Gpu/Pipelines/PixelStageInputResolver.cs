@@ -28,6 +28,8 @@ public static class PixelStageInputResolver
     private const uint InputAncillary = 0x2000;
     private const uint InputSampleCoverage = 0x4000;
     private const uint InputPositionFixedPoint = 0x8000;
+    // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS.
+    private const uint BarycentricFrontFaceAllBits = 1u << 8;
     private const uint SupportedInputBits =
         InputPerspectiveSample | InputPerspectiveCenter | InputPerspectiveCentroid | InputPerspectivePull |
         InputLinearSample | InputLinearCenter | InputLinearCentroid | InputLineStipple |
@@ -124,6 +126,7 @@ public static class PixelStageInputResolver
             PositionZ = (activeInputs & InputPositionZ) != 0,
             PositionW = (activeInputs & InputPositionW) != 0,
             FrontFace = (activeInputs & InputFrontFace) != 0,
+            FrontFaceAllBits = (activeInputs & InputFrontFace) != 0 && (shaderInterface.BarycentricControl & BarycentricFrontFaceAllBits) != 0,
             SampleShading = (activeInputs & (InputPerspectiveSample | InputLinearSample)) != 0,
             NoPerspective = (activeInputs & InputLinearCenter) != 0,
             KillEnable = control.KillEnable,
