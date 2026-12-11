@@ -9,8 +9,7 @@ using Xunit;
 namespace SharpEmu.Libs.Tests.Gpu.Images;
 
 // The shape of the Ghost of Yotei loading failure: a streamed texture's range is mapped at its start
-// only (the resident levels) and its last bytes are unmapped. The upload reads the bytes of the levels
-// the image holds and nothing else; it never invents the bytes of a level the image holds.
+// only and its last bytes are unmapped. The upload is bounded by the levels the image holds.
 public sealed partial class GuestImageCacheTests
 {
     private static (ulong Address, ulong Resident, byte[] Fill) MapStreamedPrefix(CacheHarness harness, byte value)
@@ -81,21 +80,27 @@ public sealed partial class GuestImageCacheTests
         _ = image.HashGuestEdges();
     }
 
-    // A byte of a level the image holds is never invented as zero: when the mapping stops inside the
-    // held levels the upload fails as it always has.
     [Fact]
-    public void StreamedTexture_AnUnmappedByteOfAHeldLevelFailsTheUpload()
+    public void StreamedTexture_ZeroFillsUnmappedPagesWithinAHeldLevel()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var fatal = new FatalScope();
         using var harness = new CacheHarness(_vulkan);
         var layout = StreamedTexture(0x1_0000_0000, 1).Description;
-        var held = layout.MipLayout[1].Offset + layout.MipLayout[1].Size;
-        Assert.True(held > harness.Granularity);
-        var address = harness.MapBackedPrefix(layout.Data.Size, harness.Granularity);
+        var mip = layout.MipLayout[1];
+        var resident = (mip.Offset / harness.Granularity + 1) * harness.Granularity;
+        Assert.True(resident < mip.Offset + mip.Size);
+        var address = harness.MapBackedPrefix(layout.Data.Size, resident);
+        var fill = new byte[resident];
+        Array.Fill(fill, (byte)0x5A);
+        harness.Write(address, fill);
 
         var request = StreamedTexture(address, 1);
-        Assert.ThrowsAny<Exception>(() => harness.Acquire(ref request));
-        Assert.Contains(fatal.Messages, message => message.Contains("Could not read the mapped guest image backing", StringComparison.Ordinal));
+        var image = harness.Images.Owner(harness.Acquire(ref request))!;
+        var bytes = harness.ReadImageBytes(image);
+        Assert.Contains((byte)0x5A, bytes);
+        Assert.Contains((byte)0, bytes);
+        Assert.All(bytes, value => Assert.True(value is 0x5A or 0));
+        Assert.Empty(fatal.Messages);
     }
 }

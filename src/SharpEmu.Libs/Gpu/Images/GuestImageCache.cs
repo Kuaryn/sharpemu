@@ -694,7 +694,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     }
 
     // Whether the texels of an image over this range could be read from the guest: the range is valid and its first page
-    // is mapped (ResidentImageBacking reads a mapped prefix). A descriptor read from a table the guest no longer uses may
+    // is mapped (ResidentImageBacking can read across later holes). A descriptor read from a table the guest no longer uses may
     // name memory it has unmapped since.
     public bool IsBackedImageRange(GuestSpan data) => ImageDescription.IsValidRange(data) && _backing.IsBackedRange(data.Address, 1);
 

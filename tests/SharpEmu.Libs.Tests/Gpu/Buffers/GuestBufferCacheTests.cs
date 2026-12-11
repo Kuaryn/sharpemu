@@ -132,25 +132,24 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
-    public void ImageUploadFailureIdentifiesAHoleBetweenBackedEndpoints()
+    public void ImageUploadZeroFillsAHoleBetweenBackedEndpoints()
     {
-        if (_vulkan is null) return;
+        if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         using var fatal = new FatalScope();
-        var (address, granule, _) = harness.MapBackedSandwich();
-        var size = 3 * granule;
-        harness.Worker.Run(() =>
-        {
-            var failure = Assert.Throws<SchedulerFatalException>(() =>
-                harness.Cache.ObtainBufferForImage(address, size));
-            Assert.Contains("Could not read the mapped guest image backing", failure.Message);
-            Assert.Contains($"address=0x{address:X16} size=0x{size:X16}", failure.Message);
-            Assert.Contains("range_backed=False first_byte_backed=True last_byte_backed=True", failure.Message);
-            Assert.True(harness.Memory.IsBackedRange(address, granule));
-            Assert.True(harness.Memory.IsBackedRange(address + 2 * granule, granule));
-            _ = harness.Cache.ObtainBufferForImage(address, granule);
-            harness.Scheduler.Finish();
-        });
+        var (address, granule, last) = harness.MapBackedSandwich();
+        var firstBytes = Pattern((int)granule, 9);
+        var lastBytes = Pattern((int)granule, 37);
+        harness.Write(address, firstBytes);
+        harness.Write(last, lastBytes);
+        Assert.False(harness.Memory.IsBackedRange(address + granule, granule));
+
+        var source = harness.Worker.Run(() => harness.Cache.ObtainBufferForImage(address, 3 * granule));
+        var bytes = harness.ReadBack(source.Buffer, source.Offset, 3 * granule);
+        Assert.Equal(firstBytes, bytes.AsSpan(0, (int)granule).ToArray());
+        Assert.Equal(new byte[granule], bytes.AsSpan((int)granule, (int)granule).ToArray());
+        Assert.Equal(lastBytes, bytes.AsSpan((int)(2 * granule)).ToArray());
+        Assert.Empty(fatal.Messages);
     }
 
     [Fact]
