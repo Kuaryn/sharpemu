@@ -69,7 +69,8 @@ public sealed partial class GuestImageCache
 
     private bool CanReadBack(CachedImage image)
     {
-        if (!image.SafeToDownload)
+        // After a raw write over it, the image's contents are not known to be newer than the buffer's or guest memory's.
+        if (!image.SafeToDownload || image.RawWriteAfterGpuWrite)
         {
             return false;
         }
@@ -237,7 +238,7 @@ public sealed partial class GuestImageCache
 
         if (source.IsGpuModified)
         {
-            MarkImageGpuWrite(destination);
+            InheritGpuWrite(destination, source);
         }
 
         destination.ClearBufferModified();
@@ -390,6 +391,16 @@ public sealed partial class GuestImageCache
         return newest;
     }
 
+    // The destination now holds the source's contents: after a raw write over them they are no newer than the buffer's.
+    private void InheritGpuWrite(CachedImage destination, CachedImage source)
+    {
+        MarkImageGpuWrite(destination);
+        if (source.RawWriteAfterGpuWrite)
+        {
+            destination.MarkRawWriteAfterGpuWrite();
+        }
+    }
+
     private void CopyIntoMip(ResourceSlotIdentifier destinationImageIdentifier, ResourceSlotIdentifier sourceImageIdentifier, uint mip, uint layer)
     {
         RefreshCopySource(sourceImageIdentifier);
@@ -411,7 +422,7 @@ public sealed partial class GuestImageCache
         destination.CopyMipFrom(source, mip, layer);
         if (source.IsGpuModified)
         {
-            MarkImageGpuWrite(destination);
+            InheritGpuWrite(destination, source);
         }
     }
 
@@ -620,6 +631,10 @@ public sealed partial class GuestImageCache
             PrepareCopyTarget(replacement);
             _blit.Reinterpret(cached, replacement);
             TakeGpuOwnership(replacement);
+            if (cached.RawWriteAfterGpuWrite)
+            {
+                replacement.MarkRawWriteAfterGpuWrite();
+            }
         }
         else
         {
@@ -657,6 +672,29 @@ public sealed partial class GuestImageCache
             WatchImage(retainedId);
             TakeGpuOwnership(retained);
             break;
+        }
+    }
+
+    // A depth image bound again with another stencil plane keeps the stencil the GPU wrote to its former plane as an image of
+    // its own, as a depth split does, and lets go of the former plane's association: a view of that plane then finds the kept
+    // image instead of leading to the depth image, whose stencil aspect now holds the other plane.
+    private void DetachMovedStencilPlane(ResourceSlotIdentifier depthId, CachedImage depth, GuestSpan plane)
+    {
+        var former = depth.Description.Stencil;
+        if (!depth.Description.HasStencil || !ImageDescription.IsValidRange(former) || former == plane)
+        {
+            return;
+        }
+
+        PreserveStencilBeforeDepthSplit(depthId, depth);
+        foreach (var id in FindImagesInRange(former.Address, former.Size, pageOverlap: false))
+        {
+            var record = _slots[id];
+            if (record.DepthOwner == depthId && record.Description.Data == former)
+            {
+                ReleaseImage(id);
+                break;
+            }
         }
     }
 
