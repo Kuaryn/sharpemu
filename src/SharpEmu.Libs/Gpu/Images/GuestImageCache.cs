@@ -381,13 +381,16 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         using var held = _lock.Hold();
         if (ReadsStencilPlane(request))
         {
+            var record = ResourceSlotIdentifier.Invalid;
             foreach (var candidate in FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false))
             {
-                if (IsStencilPlaneRecordFor(candidate, request))
-                {
-                    TouchImage(_slots[candidate]);
-                    return candidate;
-                }
+                TakeNewerStencilPlaneRecord(candidate, request, ref record);
+            }
+
+            if (record.IsValid)
+            {
+                TouchImage(_slots[record]);
+                return record;
             }
         }
 
@@ -779,6 +782,17 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             depth.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
             wanted.Samples <= 1 && wanted.Resources.Levels == 1 && wanted.Resources.Layers == depth.Backing.Layers &&
             wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height;
+    }
+
+    // Depths of different sizes over one plane (a title that changes its render size) each have a record of it: the plane
+    // holds what the depth written last left there.
+    private void TakeNewerStencilPlaneRecord(ResourceSlotIdentifier candidate, in ImageRequest request, ref ResourceSlotIdentifier record)
+    {
+        if (IsStencilPlaneRecordFor(candidate, request) &&
+            (!record.IsValid || _slots[candidate].GpuWriteSequence > _slots[record].GpuWriteSequence))
+        {
+            record = candidate;
+        }
     }
 
     // The registered depth image whose stencil aspect holds the plane starting at this span, with the
@@ -1274,9 +1288,22 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
     private void TakeStencilOwnership(ResourceSlotIdentifier depthIdentifier, CachedImage depth)
     {
-        var association = AssociateStencilRange(depthIdentifier, depth.Description.Stencil);
+        var plane = depth.Description.Stencil;
+        var association = AssociateStencilRange(depthIdentifier, plane);
         WatchImage(association);
-        TakeGpuOwnership(_slots[association]);
+        var record = _slots[association];
+        foreach (var other in FindImagesInRange(plane.Address, 1, pageOverlap: false))
+        {
+            // Reads of the plane resolve to this record from now on (TakeNewerStencilPlaneRecord), remembered ones too.
+            if (_slots[other] is { DepthOwner.IsValid: true } image && image.GpuWriteSequence > record.GpuWriteSequence &&
+                image.Description.Data.Address == plane.Address)
+            {
+                InvalidateLookups(plane.Address, plane.Address + plane.Size);
+                break;
+            }
+        }
+
+        TakeGpuOwnership(record);
     }
 
     private void MarkImageGpuWrite(CachedImage image, bool packedAttachment = false, uint firstLayer = 0, uint layerCount = uint.MaxValue,
