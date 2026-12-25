@@ -46,7 +46,8 @@ public sealed partial class ShortSliceTests
                 cutter.BetweenSegments(() => cutter.Executed.Add(2 * presenter.Harness.Read(label, 1)[0] + 1));
             }
             cutter.Call(() => cutter.Executed.Add(160));
-            Assert.Equal(80, cutter.Cut().Sum(slice => slice.Count));
+            // Every item up to the closing call travels in a slice.
+            Assert.Equal(321, cutter.Cut().Sum(slice => slice.Count));
             var firstPass = cutter.Run(1);
             Assert.InRange(firstPass, 1, 80);
             Assert.Equal(Enumerable.Range(-80, firstPass), cutter.Executed);
@@ -129,7 +130,7 @@ public sealed partial class ShortSliceTests
             cutter.Call(() => calls.Add((0, 0)));
             var slices = cutter.Cut();
             var workers = presenter.GetField<object?>("_workers") is not null;
-            Assert.Equal(workers ? new[] { 8, 8 } : [], slices.Select(slice => slice.Count));
+            Assert.Equal(workers ? new[] { 22 } : [], slices.Select(slice => slice.Count));
             foreach (var slice in slices) Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
             Assert.Empty(calls);
             Assert.Equal(2, harness.Read(args, 1)[0]);

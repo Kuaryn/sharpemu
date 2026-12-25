@@ -206,7 +206,6 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IShaderPipelineHost.ShaderDeviceClockEnabled => ShaderDeviceClockEnabled;
         bool IShaderPipelineHost.ShaderSignedZeroInfNanPreserveFloat32Supported =>
             _supportsShaderSignedZeroInfNanPreserveFloat32;
-        bool IShaderPipelineHost.ShaderRoundingModeRteFloat32Supported => _supportsShaderRoundingModeRteFloat32;
         bool IShaderPipelineHost.RobustBufferAccess2Enabled => _robustBufferAccess2Enabled;
         bool IShaderPipelineHost.NativeFloat16Conversions => _nativeFloat16Conversions;
         bool IShaderPipelineHost.SupportsFmaFloat16 => _supportsFmaFloat16;

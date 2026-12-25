@@ -458,81 +458,59 @@ public static partial class Gen5SpirvTranslator
                 }
             }
 
-            // The native planes need the device's infinities and NaNs (SignedZeroInfNanPreserve) and round-to-nearest-even
-            // float operations, which the module then declares (RoundingModeRTE). Without them every plane calls the integer
-            // sequence.
-            var planes = new uint[4, 6];
-            if (!_request.ShaderSignedZeroInfNanPreserveFloat32Supported || !_request.ShaderRoundingModeRteFloat32Supported)
+            uint[] hits, entries;
+            (uint[] Hits, uint[] Entries) ExactHits()
             {
+                var planes = new uint[4, 6];
                 for (var child = 0; child < 4; child++)
                     for (var bound = 0; bound < 6; bound++)
                         planes[child, bound] = BoxPlaneDistanceCall(bounds[child, bound], origin[bound % 3], inverseDirection[bound % 3]);
-                return NamedBoxOutputs(label, BoxChildren(pointers, planes, boxGrow, boxSort, extentBits, inverseDirection));
+                return ExactBoxHits(planes, boxGrow, extentBits, inverseDirection);
             }
 
-            _boxRoundingModeRte = true;
-            var ranges = inverseDirection.Select(BoxProductRange).ToArray();
-            var outOfRange = Any(origin.Select(value => BoxOperandOutOfRange(Bitcast(_uintType, value))).ToArray());
-            for (var child = 0; child < 4; child++)
+            // The rounded distances need the device's infinities and NaNs (SignedZeroInfNanPreserve).
+            if (!_request.ShaderSignedZeroInfNanPreserveFloat32Supported)
             {
-                for (var bound = 0; bound < 6; bound++)
-                {
-                    var axis = bound % 3;
-                    planes[child, bound] = BoxPlaneDistanceRounded(bounds[child, bound], origin[axis], inverseDirection[axis],
-                        out var difference);
-                    outOfRange = LogicalOr(outOfRange, BoxProductOutOfRange(difference, ranges[axis]));
-                    // A half bound converts to zero, a magnitude in [2^-24, 65504], infinity or NaN.
-                    if (!fp16) outOfRange = LogicalOr(outOfRange, BoxOperandOutOfRange(bounds[child, bound]));
-                }
+                (hits, entries) = ExactHits();
+            }
+            else
+            {
+                (var quick, var undecided, entries) = QuickBoxHits(bounds, boxGrow, extentBits, origin, inverseDirection);
+                _module.AddName(undecided, $"{label}Undecided");
+                var quickLabel = _module.AllocateId();
+                var exactLabel = _module.AllocateId();
+                var mergeLabel = _module.AllocateId();
+                _module.AddStatement(SpirvOp.SelectionMerge, mergeLabel, 0);
+                _module.AddStatement(SpirvOp.BranchConditional, undecided, exactLabel, quickLabel);
+                _module.AddLabel(exactLabel);
+                var exact = ExactHits().Hits;
+                _module.AddStatement(SpirvOp.Branch, mergeLabel);
+                _module.AddLabel(quickLabel);
+                _module.AddStatement(SpirvOp.Branch, mergeLabel);
+                _module.AddLabel(mergeLabel);
+                hits = quick.Zip(exact, (fast, slow) =>
+                    _module.AddInstruction(SpirvOp.Phi, _boolType, slow, exactLabel, fast, quickLabel)).ToArray();
             }
 
-            // A node with an operand out of range takes every plane from the integer sequence, then both share one decision.
-            _module.AddName(planes[0, 0], $"{label}Plane");
-            _module.AddName(outOfRange, $"{label}OutOfRange");
-            var exactLabel = _module.AllocateId();
-            var roundedLabel = _module.AllocateId();
-            var mergeLabel = _module.AllocateId();
-            _module.AddStatement(SpirvOp.SelectionMerge, mergeLabel, 0);
-            _module.AddStatement(SpirvOp.BranchConditional, outOfRange, exactLabel, roundedLabel);
-            _module.AddLabel(exactLabel);
-            var exactPlanes = new uint[4, 6];
-            for (var child = 0; child < 4; child++)
-                for (var bound = 0; bound < 6; bound++)
-                    exactPlanes[child, bound] = BoxPlaneDistanceCall(bounds[child, bound], origin[bound % 3], inverseDirection[bound % 3]);
-            _module.AddName(exactPlanes[0, 0], $"{label}ExactPlane");
-            _module.AddStatement(SpirvOp.Branch, mergeLabel);
-            _module.AddLabel(roundedLabel);
-            _module.AddStatement(SpirvOp.Branch, mergeLabel);
-            _module.AddLabel(mergeLabel);
-            var selected = new uint[4, 6];
-            for (var child = 0; child < 4; child++)
-                for (var bound = 0; bound < 6; bound++)
-                    selected[child, bound] = _module.AddInstruction(SpirvOp.Phi, _floatType, exactPlanes[child, bound], exactLabel,
-                        planes[child, bound], roundedLabel);
-            return NamedBoxOutputs(label, BoxChildren(pointers, selected, boxGrow, boxSort, extentBits, inverseDirection));
-        }
-
-        private uint[] NamedBoxOutputs(string label, uint[] children)
-        {
+            var children = BoxChildren(pointers, hits, entries, boxSort);
             for (var child = 0; child < children.Length; child++)
                 _module.AddName(children[child], $"{label}Output{child}");
             return children;
         }
 
-        // The children a node returns for its plane distances (child, then minimum 0-2 and maximum 3-5). Every decision
-        // reads the planes' bits as IEEE values: a device may flush subnormal operands of float comparisons, and an exact
-        // plane can be subnormal.
-        private uint[] BoxChildren(uint[] pointers, uint[,] planes, uint boxGrow, uint boxSort, uint extentBits,
+        // Whether the ray hits each child, and its entry distance (at least zero, as bits), from the exact plane distances
+        // (child, then minimum 0-2 and maximum 3-5). Every decision reads the planes' bits as IEEE values: a device may
+        // flush subnormal operands of float comparisons, and an exact plane can be subnormal.
+        private (uint[] Hits, uint[] Entries) ExactBoxHits(uint[,] planes, uint boxGrow, uint extentBits,
             IReadOnlyList<uint> inverseDirection)
         {
-            var children = new uint[4];
-            var keys = new uint[4];
+            var hits = new uint[4];
+            var entries = new uint[4];
             var positive = inverseDirection.Select(value => NotNegativeBits(Bitcast(_uintType, value))).ToArray();
-            for (var child = 0u; child < 4; child++)
+            for (var child = 0; child < 4; child++)
             {
-                var pointer = pointers[child];
                 uint enter = 0, leave = 0;
-                for (var axis = 0u; axis < 3; axis++)
+                for (var axis = 0; axis < 3; axis++)
                 {
                     var planeMin = Bitcast(_uintType, planes[child, axis]);
                     var planeMax = Bitcast(_uintType, planes[child, axis + 3]);
@@ -547,16 +525,79 @@ public static partial class Gen5SpirvTranslator
                 // Normalize negative zero before adding ULPs and saturate at infinity.
                 var exitBits = SelectU(IsZeroBits(leave), UInt(0), leave);
                 var grownExit = Ext(38, _uintType, IAdd(exitBits, boxGrow), UInt(0x7F80_0000));
-                var hit = LogicalAnd(LogicalNot(nan), LogicalAnd(NotNegativeBits(leave), LogicalAnd(
+                hits[child] = LogicalAnd(LogicalNot(nan), LogicalAnd(NotNegativeBits(leave), LogicalAnd(
                     OrderedLess(enter, extentBits), LogicalNot(OrderedLess(grownExit, enter)))));
-                children[child] = SelectU(hit, pointer, UInt(InvalidNode));
-                // An empty slot can have intersecting bounds. It must sort behind every real hit. A hit's key is its entry,
-                // at least zero, so the keys order as unsigned integers.
-                keys[child] = SelectU(Equal(children[child], InvalidNode), UInt(0x7F80_0000),
-                    SelectU(UCmp(SpirvOp.ULessThan, enter, UInt(0x8000_0000)), enter, UInt(0)));
+                entries[child] = BoxEntry(enter);
             }
 
-            // Misses sort after finite hits. Equal depths do not swap.
+            return (hits, entries);
+        }
+
+        private uint BoxEntry(uint enterBits) => SelectU(UCmp(SpirvOp.ULessThan, enterBits, UInt(0x8000_0000)), enterBits, UInt(0));
+
+        // ExactBoxHits on plane distances rounded to nearest, with whether a child's decision is open. A truncated distance
+        // has the sign of the rounded one and is at most QuickBoxSteps representable values nearer to zero: the rounded
+        // difference is one step from the truncated one at most, which moves the product by less than two steps, and rounding
+        // against truncating the product adds less than one and a half (a step below a power of two counts double, but there
+        // the first part is at most one). The maximum and minimum of three distances keep that bound, so a comparison whose
+        // sides are farther apart decides as with the exact distances. That needs a normal difference and product, which the
+        // ranges of the origin and the inverse direction give, together with an entry and exit of 2^-120 or more.
+        private const uint QuickBoxSteps = 3;
+
+        private (uint[] Hits, uint Undecided, uint[] Entries) QuickBoxHits(uint[,] bounds, uint boxGrow, uint extentBits,
+            IReadOnlyList<uint> origin, IReadOnlyList<uint> inverseDirection)
+        {
+            uint Magnitude(uint bits) => BitwiseAnd(bits, UInt(0x7fffffff));
+            uint Below(uint left, uint right) => UCmp(SpirvOp.ULessThan, left, right);
+            var steps = UInt(QuickBoxSteps);
+            // A negative or NaN extent; an origin outside [2^-102, 2^100); an inverse direction below 2^-100.
+            var undecided = Below(UInt(0x7F80_0000), extentBits);
+            for (var axis = 0; axis < 3; axis++)
+                undecided = Any(undecided,
+                    LogicalNot(Below(ISubU(Magnitude(Bitcast(_uintType, origin[axis])), UInt(25u << 23)), UInt(202u << 23))),
+                    Below(Magnitude(Bitcast(_uintType, inverseDirection[axis])), UInt(27u << 23)));
+
+            var positive = inverseDirection.Select(value => NotNegativeBits(Bitcast(_uintType, value))).ToArray();
+            var hits = new uint[4];
+            var entries = new uint[4];
+            for (var child = 0; child < 4; child++)
+            {
+                uint enter = 0, leave = 0;
+                for (var axis = 0; axis < 3; axis++)
+                {
+                    uint Plane(int bound) => RayArithmetic(SpirvOp.FMul,
+                        RayArithmetic(SpirvOp.FSub, Bitcast(_floatType, bounds[child, bound]), origin[axis]), inverseDirection[axis]);
+                    var (minimum, maximum) = (Plane(axis), Plane(axis + 3));
+                    var near = SelectF(positive[axis], minimum, maximum);
+                    var far = SelectF(positive[axis], maximum, minimum);
+                    // NMax and NMin ignore an individual NaN plane.
+                    enter = axis == 0 ? near : Ext(80, _floatType, enter, near);
+                    leave = axis == 0 ? far : Ext(79, _floatType, leave, far);
+                }
+
+                var (enterBits, leaveBits) = (Bitcast(_uintType, enter), Bitcast(_uintType, leave));
+                var entry = entries[child] = BoxEntry(enterBits);
+                // The exit must be positive and neither may be NaN.
+                var usable = LogicalAnd(LogicalNot(IsNanBits(enterBits)), Below(ISubU(leaveBits, UInt(1)), UInt(0x7F80_0000)));
+                var grownExit = IAdd(leaveBits, boxGrow);
+                hits[child] = LogicalAnd(usable, LogicalAnd(Below(entry, extentBits), LogicalNot(Below(grownExit, IAdd(entry, steps)))));
+                var miss = Any(LogicalNot(usable), LogicalNot(Below(entry, IAdd(extentBits, steps))), Below(IAdd(grownExit, steps), entry));
+                var smallest = UInt(7u << 23);
+                undecided = Any(undecided, Below(Magnitude(enterBits), smallest), Below(Magnitude(leaveBits), smallest),
+                    LogicalNot(LogicalOr(hits[child], miss)));
+            }
+
+            return (hits, undecided, entries);
+        }
+
+        // The children a node returns. Misses, and hits of an empty slot, sort behind every real hit; equal entries keep
+        // their order. The order takes the rounded entries also where the exact distances decided the hits, so a node
+        // visited again with the same hits returns them in the same order. Two entries at most QuickBoxSteps apart can order
+        // the other way than by their exact distances.
+        private uint[] BoxChildren(uint[] pointers, uint[] hits, uint[] entries, uint boxSort)
+        {
+            var children = pointers.Zip(hits, (pointer, hit) => SelectU(hit, pointer, UInt(InvalidNode))).ToArray();
+            var keys = children.Zip(entries, (child, entry) => SelectU(Equal(child, InvalidNode), UInt(0x7F80_0000), entry)).ToArray();
             var sorted = (uint[])children.Clone();
             (int, int)[] network = [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)];
             foreach (var (a, b) in network)
@@ -566,9 +607,7 @@ public static partial class Gen5SpirvTranslator
                 (keys[a], keys[b]) = (SelectU(swap, keys[b], keys[a]), SelectU(swap, keys[a], keys[b]));
             }
 
-            for (var child = 0; child < 4; child++)
-                children[child] = SelectU(boxSort, sorted[child], children[child]);
-            return children;
+            return children.Zip(sorted, (child, ordered) => SelectU(boxSort, ordered, child)).ToArray();
         }
 
         // Bound 0-2 is the minimum, 3-5 the maximum of one child box.

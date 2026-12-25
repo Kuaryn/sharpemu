@@ -52,7 +52,6 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _supportsDualSourceBlend;
         internal bool _supportsDepthBiasClamp;
         private bool _supportsShaderSignedZeroInfNanPreserveFloat32;
-        private bool _supportsShaderRoundingModeRteFloat32;
         internal bool _robustBufferAccess2Enabled;
         internal bool _nullDescriptorEnabled;
         private bool _nativeFloat16Conversions;
@@ -125,11 +124,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
             CreateDevice();
             CreatePipelineCache();
-            // The scalar graph and translation disk caches keep this game's entries beside its pipeline cache.
+            // The translation disk cache keeps this game's entries beside its pipeline cache.
             var gameCache = VulkanPipelineCacheStorage.ResolvePath(
                 VideoOutExports.GetApplicationTitleId(),
                 Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH"));
-            SharpEmu.ShaderCompiler.Resources.ShaderAnalysisCache.UseGameFolder(gameCache + ".analysis");
             // Its entries are the translator's output for their requests, so every build with the same translator shares
             // them (TranslationDiskCache.Translator); the device's features are request fields, part of each key.
             TranslationDiskCache.UseGameFolder(gameCache + ".translations", typeof(SharpEmu.Libs.Gpu.Vulkan.VulkanGuestGpuBackend).FullName);
@@ -797,7 +795,6 @@ internal static unsafe partial class VulkanVideoPresenter
             _subgroupVotesAsBallots = SubgroupVotesAsBallotsFor(driver.DriverID);
             _supportsShaderSignedZeroInfNanPreserveFloat32 =
                 floatControls.ShaderSignedZeroInfNanPreserveFloat32;
-            _supportsShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32;
             // The 16-bit float controls of NativeFloat16Conversions, which must not need the same modes for 32 or 64 bits;
             // CreateDevice adds shaderFloat16. SHARPEMU_NATIVE_FLOAT16=0 keeps the integer conversions.
             _nativeFloat16Conversions = floatControls.ShaderRoundingModeRtefloat16 && floatControls.ShaderDenormPreserveFloat16 &&

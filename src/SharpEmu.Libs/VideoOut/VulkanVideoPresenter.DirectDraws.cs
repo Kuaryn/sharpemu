@@ -58,6 +58,37 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        // The sizes of the vertex buffers a recipe binds; their addresses and record counts are in the words of each draw.
+        private sealed class DirectRecipeVertices
+        {
+            private readonly DirectVertexInput _input;
+            private readonly uint[] _strides;
+            private readonly ulong[] _constants;
+
+            internal DirectRecipeVertices(DirectVertexInput input, VertexInputInfo template)
+            {
+                _input = input;
+                _strides = Array.ConvertAll(template.Buffers, static buffer => buffer.Stride);
+                _constants = new ulong[_strides.Length];
+                foreach (var attribute in template.Attributes)
+                {
+                    // As in RenderRecorder.AcquireVertexBuffers: this bounds mode reads a constant attribute whole.
+                    if (_strides[attribute.BufferIndex] != 0 || attribute.Descriptor.OutOfBounds != 2) continue;
+                    ref var constant = ref _constants[attribute.BufferIndex];
+                    constant = Math.Max(constant, attribute.OffsetBytes + (ulong)VertexAttributeFormats.StorageByteSize(attribute.Descriptor));
+                }
+            }
+
+            internal int Count => _strides.Length;
+
+            internal (ulong Address, ulong Size) RangeOf(uint* words, int slot)
+            {
+                var (address, records) = _input.BufferOf(words + _input.WordOffset, slot);
+                var size = new VertexInputBuffer(address, _strides[slot], records).Size;
+                return (address, size == 0 ? 0 : Math.Max(size, _constants[slot]));
+            }
+        }
+
         private sealed class DirectRecipe
         {
             internal static readonly DirectRecipe Refused = new();
@@ -71,6 +102,7 @@ internal static unsafe partial class VulkanVideoPresenter
             internal IndexType IndexType;
             internal DirectRecipeStage Vertex = null!;
             internal DirectRecipeStage? Pixel;
+            internal DirectRecipeVertices? Vertices;
             internal byte[] Descriptors = [];
             internal WriteDescriptorSet* Writes;
             internal int VertexWrites;
@@ -283,6 +315,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private int _directVertexSet;
         private int _directPixelSet;
         private int _directDynamic;
+        private readonly BufferBinding[] _directVertices = new BufferBinding[VertexInputInfo.MaxBuffers];
         private GpuRingBuffer? _directRing;
         private byte* _directChunk;
         private ulong _directChunkAddress;
@@ -474,6 +507,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Indexed = template.Emission.Indexed,
                 IndexType = template.Index.Type,
                 Generation = _imageCache.LookupGeneration,
+                Vertices = state.VertexInput is { AttributeCount: not 0 } input ? new DirectRecipeVertices(input, template.State.Programs.VertexInput) : null,
             };
             var remembered = new List<GuestImageCache.RememberedTexture>();
             var images = new List<CachedImage>();
@@ -872,7 +906,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 var epoch = _directTransientEpoch;
                 var found = TryWriteDirectStage(recipe.Vertex, words, out vertexTable) && (recipe.Pixel is not { } pixel || TryWriteDirectStage(pixel, words, out pixelTable));
-                found = found && (!recipe.Indexed || TryFindDirectIndices(recipe, in draw, out indexBuffer, out firstIndex));
+                found = found && (!recipe.Indexed || TryFindDirectIndices(recipe, in draw, out indexBuffer, out firstIndex)) &&
+                    (recipe.Vertices is not { } vertices || TryFindDirectVertices(vertices, words));
                 if (_directUploads)
                 {
                     _directUploads = false;
@@ -943,6 +978,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!ReferenceEquals(recipe, _directBound)) BindDirectRecipe(recipe);
             var command = _directCommand;
             if (recipe.HasPush) PushDirectData(command, recipe, words, vertexTable, pixelTable);
+            if (recipe.Vertices is { } bound) BindDirectVertices(command, bound.Count);
             _directLast = recipe;
             if (!recipe.Indexed)
             {
@@ -1341,6 +1377,50 @@ internal static unsafe partial class VulkanVideoPresenter
             return ((offset & ((1ul << shift) - 1)) == 0 && offset >> shift <= uint.MaxValue) || MissDirect(DirectMiss.Table);
         }
 
+        private bool TryFindDirectVertices(DirectRecipeVertices vertices, uint* words)
+        {
+            for (var slot = 0; slot < vertices.Count; slot++)
+            {
+                var (address, size) = vertices.RangeOf(words, slot);
+                if (size == 0)
+                {
+                    _directVertices[slot] = NullBuffer;
+                    continue;
+                }
+
+                if (!HoldsDirectRange(address, size))
+                {
+                    if (address == 0 || !_guestMemory.CanRead(address, 1)) return MissDirect(DirectMiss.Unreadable);
+                    size = ClampMappedSize(address, size);
+                }
+
+                var (buffer, offset) = ObtainDirectIndices(address, size);
+                _directVertices[slot] = new BufferBinding(buffer.Handle.Handle, offset);
+            }
+
+            return true;
+        }
+
+        private bool HoldsDirectRange(ulong address, ulong size) =>
+            HoldsDirectIndices(ref _directBlocks[(address >> DirectRangeShift) & ((1 << DirectBlockBits) - 1)], address, size) ||
+            HoldsDirectIndices(ref _directIndices[(address >> 1) * 0x9E37_79B9_7F4A_7C15ul >> (64 - DirectIndexBits)], address, size);
+
+        private void BindDirectVertices(CommandBuffer command, int count)
+        {
+            var bindings = _directVertices.AsSpan(0, count);
+            if (VertexBuffersAlreadyBound(command, bindings)) return;
+            var buffers = stackalloc VkBuffer[count];
+            var offsets = stackalloc ulong[count];
+            for (var slot = 0; slot < count; slot++)
+            {
+                buffers[slot] = new VkBuffer(bindings[slot].Handle);
+                offsets[slot] = bindings[slot].Offset;
+            }
+
+            _vk.CmdBindVertexBuffers(command, 0, (uint)count, buffers, offsets);
+        }
+
+        // Index and vertex ranges alike: guest bytes the GPU only reads.
         private (GpuBuffer Buffer, ulong Offset) ObtainDirectIndices(ulong address, ulong size)
         {
             ref var block = ref _directBlocks[(address >> DirectRangeShift) & ((1 << DirectBlockBits) - 1)];

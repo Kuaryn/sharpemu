@@ -99,97 +99,9 @@ public static partial class Gen5SpirvTranslator
             return Bitcast(_floatType, BitwiseOr(sign, bits));
         }
 
-        // BoxPlaneDistance on the device's float operations, which the module rounds to nearest even (RoundingModeRTE) and
-        // never contracts (NoContraction). TwoSum gives the exact error of the difference and Dekker's split product that of
-        // the product, without a fused operation. An error of the other sign than its rounded value means that value is one
-        // unit farther from zero than the truncated one; a finite product rounded to infinity steps back to the largest
-        // finite value. The errors are exact while no operand is out of range (BoxOperandOutOfRange, BoxProductOutOfRange).
-        // The result can differ from BoxPlaneDistance only in a NaN's sign and payload.
-        private uint BoxPlaneDistanceRounded(uint boundBits, uint origin, uint inverseDirection, out uint difference)
-        {
-            var bound = Bitcast(_floatType, boundBits);
-            var sum = RayArithmetic(SpirvOp.FSub, bound, origin);
-            var boundPart = RayArithmetic(SpirvOp.FAdd, sum, origin);
-            var originPart = RayArithmetic(SpirvOp.FSub, sum, boundPart);
-            var error = RayArithmetic(SpirvOp.FSub, RayArithmetic(SpirvOp.FSub, bound, boundPart),
-                RayArithmetic(SpirvOp.FAdd, origin, originPart));
-            difference = TruncateRounded(sum, error);
-            var product = RayArithmetic(SpirvOp.FMul, difference, inverseDirection);
-            var (differenceHigh, differenceLow) = SplitProductOperand(difference);
-            var (inverseHigh, inverseLow) = SplitProductOperand(inverseDirection);
-            var productError = RayArithmetic(SpirvOp.FAdd, RayArithmetic(SpirvOp.FAdd, RayArithmetic(SpirvOp.FAdd,
-                    RayArithmetic(SpirvOp.FSub, RayArithmetic(SpirvOp.FMul, differenceHigh, inverseHigh), product),
-                    RayArithmetic(SpirvOp.FMul, differenceHigh, inverseLow)),
-                RayArithmetic(SpirvOp.FMul, differenceLow, inverseHigh)),
-                RayArithmetic(SpirvOp.FMul, differenceLow, inverseLow));
-            return TruncateRounded(product, productError);
-        }
-
-        // Veltkamp's split: high holds the upper 12 significand bits and low = value - high the rest, each exact.
-        private (uint High, uint Low) SplitProductOperand(uint value)
-        {
-            var scaled = RayArithmetic(SpirvOp.FMul, Float(4097f), value);
-            var high = RayArithmetic(SpirvOp.FSub, scaled, RayArithmetic(SpirvOp.FSub, scaled, value));
-            return (high, RayArithmetic(SpirvOp.FSub, value, high));
-        }
-
-        // rounded + error is the exact value. A zero error, or a NaN one from an infinite or NaN operand, keeps the value.
-        private uint TruncateRounded(uint rounded, uint error)
-        {
-            var bits = Bitcast(_uintType, rounded);
-            var away = ShiftRightLogical(BitwiseXor(bits, Bitcast(_uintType, error)), UInt(31));
-            return Bitcast(_floatType, ISubU(bits,
-                SelectU(_module.AddInstruction(SpirvOp.FOrdNotEqual, _boolType, error, Float(0f)), away, UInt(0))));
-        }
-
-        // An operand of the difference outside zero, [2^-102, 2^126), infinity and NaN. Below that range the error of the
-        // difference can be subnormal, which a device may flush to zero; above it the difference can round to infinity.
-        private uint BoxOperandOutOfRange(uint bits)
-        {
-            var magnitude = BitwiseAnd(bits, UInt(0x7fffffff));
-            return LogicalOr(UCmp(SpirvOp.ULessThan, ISubU(magnitude, UInt(1)), UInt((25u << 23) - 1)),
-                UCmp(SpirvOp.ULessThan, ISubU(magnitude, UInt(253u << 23)), UInt(2u << 23)));
-        }
-
-        // The split product is exact while every partial product is zero or normal and nothing overflows. The partial
-        // products and the error are multiples of 2^(ed + ei - 46) for the operands' exponents, so they are normal when the
-        // biased exponents sum to 174 or more; each low half is normal from a biased exponent of 24; the split's scaling
-        // (4097 times an operand) stays finite to 241, and the product and its partial products stay below 2^127 to an
-        // exponent sum of 379. For one inverse direction: the biased exponents (255 for infinity and NaN) of a nonzero
-        // difference inside that range. Every one for a zero or nonfinite inverse direction, whose product keeps its rounded
-        // value; none for a subnormal one, which a device may flush, or one out of range.
-        // An infinite or NaN difference (only an infinite or NaN operand gives one: operands in range cannot overflow) keeps
-        // its rounded product, infinity or NaN as the exact one, for every inverse direction but a subnormal one, which a
-        // device may flush to zero and turn infinity into NaN. Builders fill unused children with inverted infinite bounds.
-        private (uint Low, uint High, uint Subnormal) BoxProductRange(uint inverseDirection)
-        {
-            var magnitude = BitwiseAnd(Bitcast(_uintType, inverseDirection), UInt(0x7fffffff));
-            var exponent = ShiftRightLogical(magnitude, UInt(23));
-            var special = LogicalOr(Equal(magnitude, 0), UCmp(SpirvOp.UGreaterThanEqual, magnitude, UInt(0x7f800000)));
-            var usable = LogicalAnd(UCmp(SpirvOp.UGreaterThanEqual, exponent, UInt(24)), UCmp(SpirvOp.ULessThanEqual, exponent, UInt(241)));
-            // With 24 <= ei <= 241 both bounds stay between 24 and 241.
-            var low = Ext(41, _uintType, ISubU(UInt(174), Ext(38, _uintType, exponent, UInt(150))), UInt(24));
-            var high = Ext(38, _uintType, ISubU(UInt(379), Ext(41, _uintType, exponent, UInt(138))), UInt(241));
-            var subnormal = UCmp(SpirvOp.ULessThan, ISubU(magnitude, UInt(1)), UInt(0x007fffff));
-            return (SelectU(special, UInt(0), SelectU(usable, low, UInt(255))), SelectU(special, UInt(255), SelectU(usable, high, UInt(0))),
-                subnormal);
-        }
-
-        private uint BoxProductOutOfRange(uint difference, (uint Low, uint High, uint Subnormal) range)
-        {
-            var magnitude = BitwiseAnd(Bitcast(_uintType, difference), UInt(0x7fffffff));
-            var exponent = ShiftRightLogical(magnitude, UInt(23));
-            var finite = LogicalOr(UCmp(SpirvOp.ULessThan, exponent, range.Low), UCmp(SpirvOp.UGreaterThan, exponent, range.High));
-            return LogicalAnd(LogicalNot(Equal(magnitude, 0)),
-                _module.AddInstruction(SpirvOp.Select, _boolType, Equal(exponent, 255), range.Subnormal, finite));
-        }
-
-        // The planes of a node with an operand out of range call BoxPlaneDistance in one function, which keeps its integer
+        // The nodes the rounded distances leave open call BoxPlaneDistance in one function, which keeps its integer
         // sequence out of every plane.
         private uint _boxPlaneFunction;
-
-        // A native box plane was emitted: the entry point declares round-to-nearest-even 32-bit float operations.
-        private bool _boxRoundingModeRte;
 
         private uint BoxPlaneDistanceCall(uint boundBits, uint origin, uint inverseDirection)
         {

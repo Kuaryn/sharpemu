@@ -55,6 +55,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             input.Stage = stage;
             return TryCreateComputePipeline(input, program, out _);
         };
+        // The recorded programs are prepared from load on, ahead of the stream (ShaderProgramCache.Prefetch.cs).
+        _programs.StartPrefetch();
     }
 
     public ShaderProgramCache Programs => _programs;

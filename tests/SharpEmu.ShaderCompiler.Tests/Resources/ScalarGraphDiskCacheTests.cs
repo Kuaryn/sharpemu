@@ -207,4 +207,27 @@ public sealed class ScalarGraphDiskCacheTests
         Assert.NotEqual(key, Key(Program(instruction with { Control = new Gen5ScalarMemoryControl(1, 32, null) }, EndProgram(8))));
         Assert.Equal(key, Key(program with { Address = program.Address + 4096 }));
     }
+
+    // A graph is built in memory unless SHARPEMU_SHADER_ANALYSIS_CACHE_PATH names a folder: the game's folder keeps none.
+    // On 3683 recorded vertex/pixel programs a warm entry cost more than building the graph (key, open, read, inflate,
+    // touch: +0.24 ms and +0.4 MB per program), so the default per-game cache only slowed first use. Before this change
+    // the presenter named the game's folder through ShaderAnalysisCache.UseGameFolder; the hook is called here when present.
+    [Fact]
+    public void PlanningKeepsNoGraphsInTheGamesFolder()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "sharpemu-graph-" + Guid.NewGuid().ToString("N"));
+        var useGameFolder = typeof(ScalarValueGraph).Assembly.GetType("SharpEmu.ShaderCompiler.Resources.ShaderAnalysisCache")
+            ?.GetMethod("UseGameFolder");
+        try
+        {
+            useGameFolder?.Invoke(null, [directory]);
+            _ = ScalarGraphDiskCache.Build(Program(ScalarLoad(0, 2, 8), EndProgram(8)), 0, 16, null, 64);
+            Assert.False(Directory.Exists(directory) && Directory.EnumerateFileSystemEntries(directory).Any());
+        }
+        finally
+        {
+            useGameFolder?.Invoke(null, [null]);
+            if (Directory.Exists(directory)) Directory.Delete(directory, true);
+        }
+    }
 }

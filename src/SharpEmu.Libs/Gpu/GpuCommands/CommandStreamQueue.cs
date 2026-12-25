@@ -490,6 +490,24 @@ public sealed class CommandStreamQueue
         return false;
     }
 
+    // A release that waits for older work (YieldToOlderWork) holds back the submissions admitted after its own: the pause is
+    // ours, and on the GPU the releasing queue would have run on ahead of them. The oldest waiting release is never held,
+    // and its head stays runnable, so one of them always lands.
+    private bool HeldByReleaseLocked(CommandSubmission submission)
+    {
+        for (var queueId = 0; queueId < QueueCount; queueId++)
+        {
+            var ordinal = _waitingReleases[queueId];
+            if (ordinal != 0 && ordinal < submission.AdmissionOrdinal &&
+                _queues[queueId].First is { } head && head.Value.AdmissionOrdinal == ordinal && !head.Value.Blocked)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     // Runs one slice of the next unblocked submission on the calling thread.
     public SliceResult ProcessOne()
     {
@@ -903,7 +921,7 @@ public sealed class CommandStreamQueue
                 var queueId = (_nextQueue + offset) % QueueCount;
                 if (_queues[queueId].First is { } head &&
                     head.Value.AdmissionOrdinal <= control.CutoffOrdinal &&
-                    !head.Value.Blocked)
+                    !head.Value.Blocked && !HeldByReleaseLocked(head.Value))
                 {
                     return queueId;
                 }
@@ -913,7 +931,8 @@ public sealed class CommandStreamQueue
         for (var offset = 0; offset < QueueCount; offset++)
         {
             var queueId = (_nextQueue + offset) % QueueCount;
-            if (_queues[queueId].First is { } head && !head.Value.Blocked && DeferralReadyLocked(head.Value))
+            if (_queues[queueId].First is { } head && !head.Value.Blocked && DeferralReadyLocked(head.Value) &&
+                !HeldByReleaseLocked(head.Value))
             {
                 return queueId;
             }
@@ -925,7 +944,7 @@ public sealed class CommandStreamQueue
             for (var offset = 0; offset < QueueCount; offset++)
             {
                 var queueId = (_nextQueue + offset) % QueueCount;
-                if (_queues[queueId].First is { } head && !head.Value.Blocked)
+                if (_queues[queueId].First is { } head && !head.Value.Blocked && !HeldByReleaseLocked(head.Value))
                 {
                     return queueId;
                 }

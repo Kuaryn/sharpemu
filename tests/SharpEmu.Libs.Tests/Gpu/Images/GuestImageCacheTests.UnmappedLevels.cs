@@ -24,10 +24,10 @@ public sealed partial class GuestImageCacheTests
     private const ulong YoteiChainSize = 0x2AB000;
     private const ulong YoteiMapped = 0xC0000;
 
-    private static ImageRequest YoteiStreamedTexture(ulong address) =>
+    private static ImageRequest YoteiStreamedTexture(ulong address, uint minLevel = 0) =>
         ImageRequestBuilders.Texture(
             RegisterWords.Texture(address, GuestPixelFormat.Bc4UNorm, 2048, 2048, tile: GuestTileMode.Standard4KB,
-                baseLevel: 0, lastLevel: 11, maxMip: 11),
+                baseLevel: 0, lastLevel: 11, maxMip: 11, minLod: minLevel * 256),
             StreamedShape).Request;
 
     private static ulong YoteiMappedSpan(CacheHarness harness) =>
@@ -118,6 +118,35 @@ public sealed partial class GuestImageCacheTests
         var image = harness.Images.Owner(harness.Acquire(ref request))!;
         Assert.All(ReadBc4Level(harness, image, 0), value => Assert.Equal(0x77, value));
         Assert.All(ReadBc4Level(harness, image, 1), value => Assert.Equal(0x5A, value));
+    }
+
+    // After the game streamed level 0 out, a stale descriptor still names the whole chain while the current one starts at
+    // level 1. Each lookup released the other's image, so two bindless elements recreated both at every draw.
+    [Fact]
+    public void UnmappedLevelZero_AStaleWholeChainAndTheCurrentLevelsKeepTheirImages()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = MapThenUnmapYoteiTail(harness, 0x5A);
+
+        var stale = YoteiStreamedTexture(address);
+        _ = harness.Acquire(ref stale);
+        var current = YoteiStreamedTexture(address, minLevel: 1);
+        var currentIdentifier = harness.Acquire(ref current);
+        stale = YoteiStreamedTexture(address);
+        var staleIdentifier = harness.Acquire(ref stale);
+        for (var pass = 0; pass < 3; pass++)
+        {
+            current = YoteiStreamedTexture(address, minLevel: 1);
+            Assert.Equal(currentIdentifier, harness.Acquire(ref current));
+            Assert.Equal(0u, current.View.BaseLevel);
+            stale = YoteiStreamedTexture(address);
+            Assert.Equal(staleIdentifier, harness.Acquire(ref stale));
+        }
+
+        Assert.Equal(1u, harness.Images.Owner(currentIdentifier)!.Description.FirstLevel);
+        Assert.Equal(0u, harness.Images.Owner(staleIdentifier)!.Description.FirstLevel);
+        Assert.All(ReadBc4Level(harness, harness.Images.Owner(staleIdentifier)!, 1), value => Assert.Equal(0x5A, value));
     }
 
     // A heap element or call record of the streamed-out chain is an image of its held levels, as its upload is; a chain

@@ -1053,7 +1053,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _translation.BeginSubmission(queueId, submissionId, geometrySnapshots, _commandStream.GetInterpreter(queueId));
                 // Workers use queue-independent recording buffers. The join binds their
                 // submission context and adopts occlusion queries on the render thread.
-                _commandThread!.PostSubmissionContext(() => BeginSubmissionContext(queueId, submissionId));
+                _commandThread!.PostSubmissionContext(() => BeginSubmissionContext(queueId, submissionId), sameQueue: true);
                 return;
             }
             BeginSubmissionContext(queueId, submissionId);
@@ -1089,7 +1089,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (OnCommandThread)
             {
-                _commandThread!.PostBetweenSegments(FlushSlice);
+                _commandThread!.PostBetweenSegments(FlushSlice, publishes: true);
                 return;
             }
 
@@ -1308,10 +1308,12 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 var queued = write;
                 Action record = () => RecordEndOfPipe(in queued);
-                // These forms annotate the recording. The actual guest store has its own
-                // ordered item. Keep completion actions and soft-wait landing points as cuts.
-                if (write.Landing is null && write.Kind is (EndOfPipeWriteKind.Write32 or EndOfPipeWriteKind.Write64 or
-                    EndOfPipeWriteKind.WriteBack32 or EndOfPipeWriteKind.WriteBack64))
+                // These forms annotate the recording. The actual guest store has its own ordered item, and an interrupt or
+                // a soft-wait landing completes with whichever recording it is in. Flips, clocks and GDS words stay cuts.
+                if (write.Kind is EndOfPipeWriteKind.Write32 or EndOfPipeWriteKind.Write64 or
+                    EndOfPipeWriteKind.WriteBack32 or EndOfPipeWriteKind.WriteBack64 or
+                    EndOfPipeWriteKind.InterruptOnly or EndOfPipeWriteKind.Interrupt32 or EndOfPipeWriteKind.Interrupt64 or
+                    EndOfPipeWriteKind.InterruptWriteBack32 or EndOfPipeWriteKind.InterruptWriteBack64)
                     _commandThread!.PostBetweenSegments(record);
                 else
                     _commandThread!.Post(record);

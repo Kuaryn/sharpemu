@@ -74,6 +74,30 @@ public sealed class ReleaseOrderTests
     }
 
     [Fact]
+    public void YoungerComputeSubmissionDoesNotOvertakeAWaitingRelease()
+    {
+        // The next frame's cull was submitted without a wait and ran while this frame's graphics submission waited at a
+        // release: it overwrote the flags that submission had not read yet.
+        var (host, queue) = NewQueue();
+        Enqueue(host, queue, FirstCompute, Compute, 1, Instances(5));
+        Enqueue(host, queue, null, Graphics, 2, Release32(Label, 1), Instances(3));
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Instances(7));
+
+        Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(5u, queue.GetInterpreter(1).InstanceCount);
+
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(1u, host.ReadDword(Label));
+        Assert.Equal(3u, queue.GetInterpreter(0).InstanceCount);
+        Assert.Equal(1u, queue.GetInterpreter(2).InstanceCount);
+
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(7u, queue.GetInterpreter(2).InstanceCount);
+        Assert.Equal(SliceResult.NoWork, queue.ProcessOne());
+    }
+
+    [Fact]
     public void ReleaseLandsWhileAnOlderComputeSubmissionWaitsForIt()
     {
         var (host, queue) = NewQueue();

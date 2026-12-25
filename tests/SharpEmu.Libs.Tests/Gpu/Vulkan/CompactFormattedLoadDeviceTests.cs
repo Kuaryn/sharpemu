@@ -42,6 +42,13 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         var program = FormattedReadProgram();
         var standard = Compile(program, compact: false);
         var compact = Compile(program, compact: true);
+        // The same reads in a loop of two turns, their V# described once before it (HoistLoopDescriptors), in both lowerings.
+        var looped = FormattedReadProgram(turns: 2);
+        Compiled[] hoisted = [Compile(looped, compact: false), Compile(looped, compact: true)];
+        foreach (var arm in hoisted)
+        {
+            Assert.Equal(1, FormatTableLookups(arm.Spirv));
+        }
         output.WriteLine($"module: {standard.Spirv.Length} B default, {compact.Spirv.Length} B compact");
         Assert.Contains("decodeTypedElement", System.Text.Encoding.ASCII.GetString(compact.Spirv));
 
@@ -55,8 +62,10 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         ];
         uint[] selects = [4 | (5 << 3) | (6 << 6) | (7 << 9), 6 | (5 << 3) | (4 << 6) | (1 << 9), 7 | (0 << 3) | (4 << 6) | (5 << 9)];
         long dispatches = 0, words = 0, mismatches = 0, live = 0, faultMismatches = 0, faulted = 0, onlyDefault = 0, onlyCompact = 0;
+        long loopWords = 0, loopMismatches = 0;
         var firstMismatch = string.Empty;
         var firstFault = string.Empty;
+        var firstLoopMismatch = string.Empty;
         using var harness = new ImageTestHarness(vulkan!);
         var first = ImageTestHarness.Pattern((int)PageSize, 51);
         var second = ImageTestHarness.Pattern((int)PageSize, 52);
@@ -66,6 +75,8 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
             {
                 using var standardRunner = new LayoutComputeRunner(harness, standard.Request, standard.Spirv);
                 using var compactRunner = new LayoutComputeRunner(harness, compact.Request, compact.Spirv);
+                using var hoistedRunner = new LayoutComputeRunner(harness, hoisted[0].Request, hoisted[0].Spirv);
+                using var hoistedCompactRunner = new LayoutComputeRunner(harness, hoisted[1].Request, hoisted[1].Spirv);
                 foreach (var (dataBase, records, secondPage) in cases)
                 {
                     var page = (byte[])first.Clone();
@@ -76,6 +87,20 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
                     var a = Run(harness, standardRunner, standard, page, secondPage ? second : null);
                     var b = Run(harness, compactRunner, compact, page, secondPage ? second : null);
                     dispatches++;
+                    // A hoisted description reads as each read's own does: the same values and missing pages.
+                    foreach (var (runner, compiled, reference) in new[] { (hoistedRunner, hoisted[0], a), (hoistedCompactRunner, hoisted[1], b) })
+                    {
+                        var c = Run(harness, runner, compiled, page, secondPage ? second : null);
+                        loopWords += c.Result.Length;
+                        loopMismatches += c.Result.Where((word, index) => word != reference.Result[index]).Count() +
+                            c.Faults.Where((word, index) => word != reference.Faults[index]).Count();
+                        if (loopMismatches != 0 && firstLoopMismatch.Length == 0)
+                        {
+                            firstLoopMismatch = $"format {format} select 0x{select:X3} base 0x{dataBase:X} records {records} second page {secondPage} " +
+                                $"compact {compiled == hoisted[1]}";
+                        }
+                    }
+
                     for (var index = 0; index < a.Result.Length; index++)
                     {
                         words++;
@@ -112,10 +137,37 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         if (firstMismatch.Length != 0) output.WriteLine($"first mismatch: {firstMismatch}");
         output.WriteLine($"missing pages reported only by the default lowering: {onlyDefault}, only by the compact one: {onlyCompact}");
         if (firstFault.Length != 0) output.WriteLine($"first fault mismatch: {firstFault}");
+        output.WriteLine($"looped reads: {loopWords} words and fault words compared with the unlooped ones, {loopMismatches} mismatches" +
+            (firstLoopMismatch.Length != 0 ? $"; first: {firstLoopMismatch}" : string.Empty));
         Assert.True(live > 0 && faulted > 0, "the cases read data and record faults");
         Assert.Equal(0, mismatches);
         Assert.Equal(0, onlyDefault);
+        Assert.Equal(0, loopMismatches);
     }
+
+    // A loop that does not write the V# of its formatted reads works the V#'s format out once, before the loop: one lookup in
+    // the format table for the seven reads (each read looked it up before, and the shared decoder once more). A loop that
+    // writes the V#'s word 3 keeps at least one lookup per read.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ALoopWorksOutTheFormatOfAVSharpItDoesNotWriteOnce(bool compact, bool writesDescriptor)
+    {
+        var lookups = FormatTableLookups(Compile(FormattedReadProgram(turns: 2, writesDescriptor), compact).Spirv);
+        if (writesDescriptor)
+        {
+            Assert.True(lookups >= 7, $"{lookups} lookups");
+        }
+        else
+        {
+            Assert.Equal(1, lookups);
+        }
+    }
+
+    // OpAccessChain instructions into the unified-format table (gfx10BufferFormats).
+    private static int FormatTableLookups(byte[] spirv) => AccessChainsInto(spirv, "gfx10BufferFormats");
 
     // In the default lowering a formatted read through a run-time V# reads its element's dwords once: the code looks the
     // element up in the page table twice (its first dword's page and, when the element crosses a page, its last dword's),
@@ -148,7 +200,9 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
     }
 
     // OpAccessChain instructions into the page table block.
-    private static int PageTableLookups(byte[] spirv)
+    private static int PageTableLookups(byte[] spirv) => AccessChainsInto(spirv, "deviceAddressPageTable");
+
+    private static int AccessChainsInto(byte[] spirv, string name)
     {
         var words = new uint[spirv.Length / sizeof(uint)];
         Buffer.BlockCopy(spirv, 0, words, 0, spirv.Length);
@@ -159,7 +213,7 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
             var op = (SpirvOp)(words[offset] & 0xFFFF);
             var length = (int)(words[offset] >> 16);
             if (op == SpirvOp.Name &&
-                System.Text.Encoding.ASCII.GetString(MemoryMarshal.AsBytes(words.AsSpan(offset + 2, length - 2))).TrimEnd('\0') == "deviceAddressPageTable")
+                System.Text.Encoding.ASCII.GetString(MemoryMarshal.AsBytes(words.AsSpan(offset + 2, length - 2))).TrimEnd('\0') == name)
                 table = words[offset + 1];
             else if (op == SpirvOp.AccessChain)
                 chains.Add(words[offset + 3]);
@@ -189,8 +243,10 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
     }
 
     // s[20:23] = the V# at GuestBase (read through the page table), v5 = lane * 7, v8..v47 preset, the vector reads into
-    // v8..v30, the scalar reads into v31..v46, and v8..v47 stored as lane * 256 bytes of the result buffer (s[4:7]).
-    private static Gen5ShaderProgram FormattedReadProgram()
+    // v8..v30, the scalar reads into v31..v46, and v8..v47 stored as lane * 256 bytes of the result buffer (s[4:7]). With
+    // turns, the presets and vector reads run in a loop of that many turns; writesDescriptor rewrites s23 (the V#'s word 3,
+    // same value) inside the loop.
+    private static Gen5ShaderProgram FormattedReadProgram(uint turns = 0, bool writesDescriptor = false)
     {
         var instructions = new List<Gen5ShaderInstruction>
         {
@@ -201,6 +257,13 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
             Vop2(24, "VMulU32U24", 5, Operand(7), Gen5Operand.Vector(0)),
         };
         uint pc = 32;
+        if (turns != 0)
+        {
+            instructions.Add(MoveScalar(pc, 19, 0));
+            pc += 8;
+        }
+
+        var top = pc;
         // Every stored register starts known: D16 reads keep the other half, and v18/v22/v23 are not read into.
         for (uint register = 8; register < 48; register++, pc += 8)
         {
@@ -222,6 +285,22 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         foreach (var (opcode, dwords, data) in reads)
         {
             instructions.Add(BufferAccess(pc, opcode, 20, dwords: dwords, vectorData: data, offsetEnabled: true, vectorAddress: 5));
+            pc += 8;
+        }
+
+        if (turns != 0)
+        {
+            if (writesDescriptor)
+            {
+                instructions.Add(Sop2(pc, "SOrB32", 23, Gen5Operand.Scalar(23), Operand(0)));
+                pc += 8;
+            }
+
+            instructions.Add(Sop2(pc, "SAddU32", 19, Gen5Operand.Scalar(19), Operand(1)));
+            pc += 8;
+            instructions.Add(Sopc(pc, "SCmpLtU32", Gen5Operand.Scalar(19), Operand(turns)));
+            pc += 8;
+            instructions.Add(Branch(pc, "SCbranchScc1", checked((short)(((int)top - (int)pc - 4) / 4))));
             pc += 8;
         }
 

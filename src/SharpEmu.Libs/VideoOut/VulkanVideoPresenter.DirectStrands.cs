@@ -18,6 +18,7 @@ using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.ShaderCompiler.Resources;
 using Silk.NET.Vulkan;
+using VkBuffer = Silk.NET.Vulkan.Buffer;
 
 namespace SharpEmu.Libs.VideoOut;
 
@@ -33,6 +34,7 @@ internal static unsafe partial class VulkanVideoPresenter
         Sets,
         Arguments,
         Indices,
+        Vertices,
         Table,
         Short,
         Count,
@@ -459,6 +461,12 @@ internal static unsafe partial class VulkanVideoPresenter
             private DynamicDrawState _dynamicState;
             private ulong _indexBuffer;
             private IndexType _indexType;
+            private int _vertexCount;
+            private int _boundVertices;
+            private readonly GpuBuffer?[] _vertexBuffers = new GpuBuffer?[VertexInputInfo.MaxBuffers];
+            private readonly ulong[] _vertexOffsets = new ulong[VertexInputInfo.MaxBuffers];
+            private readonly ulong[] _boundVertexBuffers = new ulong[VertexInputInfo.MaxBuffers];
+            private readonly ulong[] _boundVertexOffsets = new ulong[VertexInputInfo.MaxBuffers];
             private int _slab;
             private uint _slabUsed;
 
@@ -570,6 +578,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     copied = true;
                 }
 
+                if (recipe.Vertices is { } vertices && !TryFindVertices(vertices, batch.Words + draw.Words)) return StrandHole.Vertices;
                 uint* vertexBlock = null;
                 uint* pixelBlock = null;
                 ulong vertexTable = 0;
@@ -586,6 +595,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var words = batch.Words + draw.Words;
                 if (vertexBlock != null) WriteStage(recipe.Vertex, words, vertexBlock, index, pixel: false);
                 if (pixelBlock != null) WriteStage(recipe.Pixel!, words, pixelBlock, index, pixel: true);
+                if (recipe.Vertices is { } drawn) BindVertices(ref piece, drawn, words);
                 Bind(recipe, vertexSet, pixelSet);
                 if (recipe.HasPush) _host.PushDirectData(_command, recipe, words, vertexTable, pixelTable);
                 Emit(recipe, in draw, indices, firstIndex, records);
@@ -689,6 +699,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _pixelSet = 0;
                 _dynamic = 0;
                 _indexBuffer = 0;
+                _boundVertices = 0;
             }
 
             private void Finish()
@@ -732,7 +743,50 @@ internal static unsafe partial class VulkanVideoPresenter
                     return;
                 }
 
+                if (_record.IndexCount == indices.Length)
+                {
+                    Array.Resize(ref _record.Indices, indices.Length * 2);
+                    indices = _record.Indices;
+                }
+
                 indices[_record.IndexCount++] = new StrandIndices { Buffer = buffer, Begin = address, End = address + size };
+            }
+
+            private bool TryFindVertices(DirectRecipeVertices vertices, uint* words)
+            {
+                _vertexCount = vertices.Count;
+                for (var slot = 0; slot < _vertexCount; slot++)
+                {
+                    var (address, size) = vertices.RangeOf(words, slot);
+                    if (size == 0 || !_snapshot.TryFind(address, size, out var buffer, out _) || buffer is GpuRingBuffer || !buffer.CacheIdentifier.IsValid ||
+                        _host._bufferCache.MayHaveCpuDirtyPages(address, size)) return false;
+                    _vertexBuffers[slot] = buffer;
+                    _vertexOffsets[slot] = buffer.Offset(address);
+                }
+
+                return true;
+            }
+
+            private void BindVertices(ref StrandPiece piece, DirectRecipeVertices vertices, uint* words)
+            {
+                var count = _vertexCount;
+                var bound = _boundVertices == count;
+                var buffers = stackalloc VkBuffer[count];
+                var offsets = stackalloc ulong[count];
+                for (var slot = 0; slot < count; slot++)
+                {
+                    var buffer = _vertexBuffers[slot]!;
+                    var (address, size) = vertices.RangeOf(words, slot);
+                    AddIndices(ref piece, buffer, address, size);
+                    buffers[slot] = buffer.Handle;
+                    offsets[slot] = _vertexOffsets[slot];
+                    bound &= _boundVertexBuffers[slot] == buffer.Handle.Handle && _boundVertexOffsets[slot] == offsets[slot];
+                    _boundVertexBuffers[slot] = buffer.Handle.Handle;
+                    _boundVertexOffsets[slot] = offsets[slot];
+                }
+
+                _boundVertices = count;
+                if (!bound) _vk.CmdBindVertexBuffers(_command, 0, (uint)count, buffers, offsets);
             }
 
             private bool TryFindIndices(DirectRecipe recipe, in DirectDraw draw, out GpuBuffer? buffer, out uint firstIndex)

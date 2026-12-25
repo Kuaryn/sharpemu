@@ -179,10 +179,12 @@ public sealed class CompactMemoryAccessPolicyTests
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
         var compact = Opcodes(shader.Spirv);
         var standard = Opcodes(Compile(program, compact: false));
-        // The invocation reports its first and last missing pages when it ends, not one per dword; a load no longer branches.
+        // The invocation reports its first and last missing pages when it ends, not one per dword, in both lowerings; a compact
+        // load no longer branches.
         // A store's write-bitmap mark is one call to a shared function, which holds the module's only other atomic OR.
         Assert.True(compact.Count(op => op == SpirvOp.AtomicOr) <= 3);
-        Assert.True(standard.Count(op => op == SpirvOp.AtomicOr) >= count);
+        // Two reports, and one device write mark per store.
+        Assert.True(standard.Count(op => op == SpirvOp.AtomicOr) <= 2 + count / 2, $"{standard.Count(op => op == SpirvOp.AtomicOr)} atomics");
         var compactBranches = compact.Count(op => op == SpirvOp.BranchConditional);
         var standardBranches = standard.Count(op => op == SpirvOp.BranchConditional);
         Assert.True(compactBranches * 2 < standardBranches, $"{compactBranches} compact against {standardBranches} default conditional branches");
@@ -217,10 +219,10 @@ public sealed class CompactMemoryAccessPolicyTests
         }
     }
 
-    // The compact lowering reports an invocation's first and last missing pages when it ends; the null page, reached through
-    // a zero read from a missing page, never replaces them. The default lowering reports every missing page.
+    // A compact program's invocation reports its first and last missing pages when it ends; the null page, reached through a
+    // zero read from a missing page, never replaces them. A small program reports every page it misses, at the load.
     [Fact]
-    public void CompactLoweringReportsFirstAndLastMissingPagesButNotTheNullPage()
+    public void AnInvocationReportsItsFirstAndLastMissingPagesButNotTheNullPage()
     {
         const ulong first = InputAddress, middle = InputAddress + 0x4000, last = InputAddress + 0x8000;
         var program = Program(
@@ -247,7 +249,33 @@ public sealed class CompactMemoryAccessPolicyTests
         var bit = (int)((first >> Gen5SpirvTranslator.DeviceAddressPageBits) & 31);
         Assert.Equal(0b111ul << bit, Faults(compact: false, word));
         Assert.Equal(0b101ul << bit, Faults(compact: true, word));
+        Assert.Equal(0ul, Faults(compact: false, ".0.0"));
         Assert.Equal(0ul, Faults(compact: true, ".0.0"));
+    }
+
+    // The dwords of one load share a page lookup in the default lowering too: the first and the last dword's pages, one
+    // missing-page report each, and every dword reads its own word on either page.
+    [Theory]
+    [InlineData(InputAddress)]
+    [InlineData(InputAddress + 0x3FF8)]
+    public void ASmallProgramsLoadOfSeveralDwordsLooksUpTwoPages(ulong input)
+    {
+        // The scalar load's base comes from a lane, so the host cannot read its dwords ahead of the dispatch.
+        var scalar = Compile(Program(
+            Vop2(0x00, "VAddU32", 8, Operand(unchecked((uint)input)), Gen5Operand.Vector(0)), ReadFirstLane(0x08, 12, 8),
+            MoveScalar(0x0C, 13, (uint)(input >> 32)), ScalarLoad(0x14, 12, 16, count: 4), EndProgram(0x1C)), compact: false);
+        Assert.Equal(2, Opcodes(scalar).Count(op => op == SpirvOp.AtomicOr));
+
+        var global = Compile(Program(
+            MoveScalar(0x00, 12, unchecked((uint)input)), MoveScalar(0x08, 13, (uint)(input >> 32)), MoveVector(0x10, 0, 0),
+            GlobalMemory(0x18, "GlobalLoadDwordx4", 12, 0, 1, 0, dwords: 4), EndProgram(0x20)), compact: false);
+        Assert.Equal(2, Opcodes(global).Count(op => op == SpirvOp.AtomicOr));
+        var executor = new SpirvExecutor(global);
+        executor.Run(Word, (_, _) => throw new InvalidOperationException("the program stores nothing"));
+        for (var dword = 0u; dword < 4; dword++)
+        {
+            Assert.Equal(Word(input + dword * 4), executor.ReadVariable($"v{1 + dword}", string.Empty));
+        }
     }
 
     private static uint Word(ulong address) => unchecked((uint)(address * 0x9E3779B97F4A7C15ul >> 32));

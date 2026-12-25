@@ -465,7 +465,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 ((IShaderPipelineHost)this).SharedInt64AtomicsEnabled,
                 ((IShaderPipelineHost)this).ExecGuardElisionEnabled,
                 _supportsShaderSignedZeroInfNanPreserveFloat32,
-                _supportsShaderRoundingModeRteFloat32,
                 _nativeFloat16Conversions,
                 _supportsFmaFloat16,
                 _subgroupVotesAsBallots,
@@ -522,7 +521,6 @@ internal static unsafe partial class VulkanVideoPresenter
                     nativeFloat16Conversions: _nativeFloat16Conversions,
                     fmaFloat16: _supportsFmaFloat16,
                     subgroupVotesAsBallots: _subgroupVotesAsBallots,
-                    roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
                     tableBlocks: ((IShaderPipelineHost)this).TableBlocks,
                     frontendOf: Agc.AgcExports.ShaderFrontendForDomain,
                     prepared: Volatile.Read(ref _shaderPrewarmList)?.Prepared))
@@ -874,7 +872,6 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool ImageInt64AtomicsEnabled => _inner.ImageInt64AtomicsEnabled;
             public bool ShaderDeviceClockEnabled => _inner.ShaderDeviceClockEnabled;
             public bool ShaderSignedZeroInfNanPreserveFloat32Supported => _inner.ShaderSignedZeroInfNanPreserveFloat32Supported;
-            public bool ShaderRoundingModeRteFloat32Supported => _inner.ShaderRoundingModeRteFloat32Supported;
             public bool RobustBufferAccess2Enabled => _inner.RobustBufferAccess2Enabled;
             public bool NativeFloat16Conversions => _inner.NativeFloat16Conversions;
             public bool SupportsFmaFloat16 => _inner.SupportsFmaFloat16;

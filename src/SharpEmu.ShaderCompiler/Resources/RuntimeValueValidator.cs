@@ -153,7 +153,7 @@ public sealed class RuntimeValueValidator
             case ScalarValueKind.ResourceTableWord:
                 return value.Payload < (ulong)_tableReadCount;
             case ScalarValueKind.ScalarAddressWord:
-                if (!IsRawRead(value) || value.Operands[0].Kind != ScalarValueKind.AddressHandle)
+                if (!IsRawRead(value) || value.Operands[0].Kind != ScalarValueKind.AddressHandle || _graph.Memory[value.MemoryIndex].DeviceOnly)
                 {
                     return false;
                 }

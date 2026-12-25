@@ -112,6 +112,8 @@ public interface ICommandStreamHost
 
     internal unsafe bool TryEvaluateDirect(Direct.DirectTable table, ReadOnlySpan<uint> userData, ulong shaderBase, uint* output, ulong* registers) => false;
 
+    internal unsafe bool TryEvaluateDirect(Direct.DirectVertexInput input, ReadOnlySpan<uint> userData, uint* output) => false;
+
     internal long DirectOrder => 0;
 
     internal void NoteDirectSubmission()

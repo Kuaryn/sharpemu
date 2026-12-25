@@ -230,12 +230,18 @@ public static partial class Gen5SpirvTranslator
             _callTargetSlots = callTargets?.Select((address, slot) => (address, slot)).ToDictionary(entry => entry.address, entry => entry.slot);
             _hasIndirectControlFlow = request.Program.Instructions.Any(
                 static instruction => instruction.Opcode is "SSetpcB64" or "SSwappcB64");
-            _usesBufferAtomics = request.Program.Instructions.Any(static instruction =>
-                instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) ||
-                instruction.Opcode.StartsWith("GlobalAtomic", StringComparison.Ordinal));
-            _usesGlcBufferLoads = request.Program.Instructions.Any(static instruction =>
-                instruction.Opcode.StartsWith("BufferLoad", StringComparison.Ordinal) &&
-                instruction.Control is Gen5BufferMemoryControl { Glc: true });
+            // A program with buffer atomics, or that polls a word past its wave's cache (GLC) before it reads what another thread
+            // group stored (Gen5ReadOrderAnalysis), communicates through guest memory with its other thread groups, so its
+            // plain loads must see their stores and not a cached line from before them. Without either, nothing orders its reads
+            // after another group's stores, and Coherent reads would only skip the host's first-level cache. (GLC loads beside
+            // an image or data share atomic may sit behind a lock.)
+            _sharesBufferWrites =
+                request.Program.Instructions.Any(static instruction =>
+                    instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) ||
+                    instruction.Opcode.StartsWith("GlobalAtomic", StringComparison.Ordinal)) ||
+                AcquireWaits.Count != 0 ||
+                (request.Program.Instructions.Any(static instruction => IsGlcAccess(instruction, "Load")) &&
+                 request.Program.Instructions.Any(static instruction => instruction.Opcode.Contains("Atomic", StringComparison.Ordinal)));
             _walksBvh = request.Program.Instructions.Any(static instruction =>
                 instruction.Opcode.StartsWith("ImageBvh", StringComparison.Ordinal));
             _usesCoherentBufferPairs = request.Program.Instructions.Any(static instruction =>
@@ -314,8 +320,12 @@ public static partial class Gen5SpirvTranslator
             {
                 _waveLowering = new HalfWave64Lowering(this);
             }
+            // The image rule leaves out what the paired lowering runs differently: groups that end inside a wave, whose missing
+            // lanes meet no barrier and answer no lane read, and LDS in device memory.
             else if (_stage == Gen5SpirvStage.Compute && request.HostComputeSubgroup32 &&
-                     (PairsWave64Lanes(PairedWave64Mode, (ulong)_localSizeX * _localSizeY * _localSizeZ) ||
+                     (PairsWave64Lanes(PairedWave64Mode, (ulong)_localSizeX * _localSizeY * _localSizeZ,
+                          UsesLdsSpill || EmulatedWave64Lowering.GroupCanBePartial(this, (ulong)_localSizeX * _localSizeY * _localSizeZ)
+                              ? null : request.Program) ||
                       (PairedWave64Mode != "0" && request.Program.Instructions.Any(Ir.Gen5WaveLaneLocalAnalysis.WaitsForTheWavesStores))))
             {
                 _pairedLanes = true;
@@ -510,7 +520,9 @@ public static partial class Gen5SpirvTranslator
                 _deviceAddressWrittenPage = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(uint.MaxValue));
                 _module.AddName(_deviceAddressWrittenPage, "deviceAddressWrittenPage");
                 _interfaces.Add(_deviceAddressWrittenPage);
-                if (_compactMemoryAccess && !request.TraceDeviceAddressFaults)
+                _reportsMissingPagesAtEnd = _compactMemoryAccess ||
+                    CompactMemoryAccessPolicy.CountDeviceAddressDwords(request.Memory.Entries) >= MissingPagesAtEndThreshold;
+                if (!request.TraceDeviceAddressFaults && _reportsMissingPagesAtEnd)
                 {
                     _deviceAddressFaultPage = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(uint.MaxValue));
                     _module.AddName(_deviceAddressFaultPage, "deviceAddressFaultPage");
@@ -572,11 +584,8 @@ public static partial class Gen5SpirvTranslator
             _module.AddName(_globalBuffers, "guestBuffers");
             _module.AddDecoration(_globalBuffers, SpirvDecoration.DescriptorSet, 0);
             _module.AddDecoration(_globalBuffers, SpirvDecoration.Binding, bindingNumber);
-            if (_usesBufferAtomics || _usesGlcBufferLoads)
+            if (_sharesBufferWrites)
             {
-                // A program with buffer atomics, or with loads past its wave's cache (GLC), communicates through guest memory
-                // with its other thread groups, so its plain loads must see their stores and not a cached line from before
-                // them.
                 _module.AddDecoration(_globalBuffers, SpirvDecoration.Coherent);
             }
 
@@ -611,7 +620,7 @@ public static partial class Gen5SpirvTranslator
             _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Binding, bindingNumber);
             _module.AddDecoration(_globalBuffers, SpirvDecoration.Aliased);
             _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Aliased);
-            if (_usesBufferAtomics || _usesGlcBufferLoads)
+            if (_sharesBufferWrites)
             {
                 _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Coherent);
             }
@@ -831,7 +840,7 @@ public static partial class Gen5SpirvTranslator
 
         private uint TableBufferWordPointer(int binding, uint dwordAddress)
         {
-            if (!_usesBufferAtomics && !_usesGlcBufferLoads)
+            if (!_sharesBufferWrites)
             {
                 return PhysicalWordPointer(CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding)), dwordAddress);
             }
@@ -1123,7 +1132,18 @@ public static partial class Gen5SpirvTranslator
             var mapped = _module.AddInstruction(SpirvOp.INotEqual, _boolType, entry, ULong(0));
             EmitConditional(LogicalAnd(inTable, LogicalNot(mapped)), () =>
             {
-                if (_request.TraceDeviceAddressFaults)
+                if (!_request.TraceDeviceAddressFaults)
+                {
+                    if (_reportsMissingPagesAtEnd)
+                    {
+                        RecordMissingPage(pageIndex, _module.ConstantBool(true));
+                        return;
+                    }
+
+                    ReportDeviceAddressFault(pageIndex, _module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, UInt(0)));
+                    return;
+                }
+
                 {
                     var length = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _faultBuffer, 0);
                     var recordStart = _module.AddInstruction(SpirvOp.ISub, _uintType, length, UInt(16));
@@ -1173,15 +1193,7 @@ public static partial class Gen5SpirvTranslator
 
             if (!_request.TraceDeviceAddressFaults)
             {
-                // The invocation keeps its first and last missing pages and reports them when it ends (FlushDeviceAddressFault):
-                // an atomic at every load site made large shaders compile several times slower. The null page is never
-                // recorded: a pointer read as zero from a missing page would otherwise replace the page that is missing.
-                var recorded = LogicalAnd(missing, _module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, UInt(0)));
-                var first = Load(_uintType, _deviceAddressFirstFaultPage);
-                Store(_deviceAddressFirstFaultPage, _module.AddInstruction(SpirvOp.Select, _uintType,
-                    LogicalAnd(recorded, _module.AddInstruction(SpirvOp.IEqual, _boolType, first, UInt(uint.MaxValue))), pageIndex, first));
-                Store(_deviceAddressFaultPage,
-                    _module.AddInstruction(SpirvOp.Select, _uintType, recorded, pageIndex, Load(_uintType, _deviceAddressFaultPage)));
+                RecordMissingPage(pageIndex, missing);
                 return (IAdd64(entry, And64(masked, ULong(DeviceAddressPageSize - 1))), mapped);
             }
 
@@ -1211,6 +1223,26 @@ public static partial class Gen5SpirvTranslator
             return (pointer, mapped);
         }
 
+        // In a compact program and in one with many loads (MissingPagesAtEndThreshold), the invocation keeps its first and last
+        // missing pages and reports them when it ends (FlushDeviceAddressFault): an atomic at every load site made large
+        // shaders compile several times slower and, though rarely run, cost Ghost of Yotei's cloth programs (188 dwords, 500
+        // sites) a tenth of their GPU time. Every other program reports at the load: kept to the end, the two pages cost the
+        // full-screen passes (40 to 70 dwords) 4 to 11 % of theirs. The null page is never recorded: a pointer read as
+        // zero from a missing page would otherwise replace the page that is missing.
+        private void RecordMissingPage(uint pageIndex, uint missing)
+        {
+            var recorded = LogicalAnd(missing, _module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, UInt(0)));
+            var first = Load(_uintType, _deviceAddressFirstFaultPage);
+            Store(_deviceAddressFirstFaultPage, _module.AddInstruction(SpirvOp.Select, _uintType,
+                LogicalAnd(recorded, _module.AddInstruction(SpirvOp.IEqual, _boolType, first, UInt(uint.MaxValue))), pageIndex, first));
+            Store(_deviceAddressFaultPage,
+                _module.AddInstruction(SpirvOp.Select, _uintType, recorded, pageIndex, Load(_uintType, _deviceAddressFaultPage)));
+        }
+
+        // Between the 70 dwords of the largest full-screen pass measured and the 188 of the cloth programs.
+        private const int MissingPagesAtEndThreshold = 128;
+
+        private bool _reportsMissingPagesAtEnd;
         private uint _deviceAddressFaultPage;
         private uint _deviceAddressFirstFaultPage;
         private uint _deviceAddressWrittenPage;
@@ -1240,10 +1272,7 @@ public static partial class Gen5SpirvTranslator
             EmitConditional(fresh, () =>
             {
                 Store(_deviceAddressWrittenPage, page);
-                // Both bitmaps have the same size; the last 32 words are the trace records.
-                var length = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _faultBuffer, 0);
-                var bitmapWords = ShiftRightLogical(_module.AddInstruction(SpirvOp.ISub, _uintType, length, UInt(32)), UInt(1));
-                var word = IAdd(bitmapWords, ShiftRightLogical(page, UInt(5)));
+                var word = IAdd(FaultBitmapWords(), ShiftRightLogical(page, UInt(5)));
                 var inRange = IsBlockWordInRange(_faultBuffer, word);
                 // The lanes of a store mostly write one page, so the first lane marks it for every lane on the same page
                 // and only the lanes on other pages mark their own: one atomic per subgroup instead of one per lane.
@@ -1271,6 +1300,10 @@ public static partial class Gen5SpirvTranslator
                 EmitConditional(LogicalNot(Load(_boolType, HelperInvocationInput())), Mark);
             });
         }
+
+        // The words of the fault bitmap, and of the write bitmap after it: one bit per page of the page table.
+        private uint FaultBitmapWords() =>
+            ShiftRightLogical(IAdd(_module.AddInstruction(SpirvOp.ArrayLength, _uintType, _pageTable, 0), UInt(31)), UInt(5));
 
         private void FlushDeviceAddressFault()
         {
@@ -1383,7 +1416,7 @@ public static partial class Gen5SpirvTranslator
             {
                 _module.AddStatement(SpirvOp.Store, DeviceWordPointer(pointer), value, 2u, 4u);
                 MarkDeviceAddressWrite(address64);
-            });
+            }, () => EmitConditional(allowed, () => KeepMissingStore(address64, value, UInt(uint.MaxValue))));
         }
 
         private void StoreDeviceMaskedWord(uint address64, uint value, uint mask, uint allowed)
@@ -1401,7 +1434,7 @@ public static partial class Gen5SpirvTranslator
                         () => _module.AddStatement(SpirvOp.Store, wordPointer, value, 2u, 4u),
                         () => EmitMaskedWordExchange(wordPointer, value, mask));
                     MarkDeviceAddressWrite(address64);
-                });
+                }, () => KeepMissingStore(address64, value, mask));
             });
         }
 
@@ -1571,8 +1604,11 @@ public static partial class Gen5SpirvTranslator
                 inRange[index] = allowed is null ? fits : LogicalAnd(allowed[index], fits);
             }
 
-            return _compactMemoryAccess ? LoadDeviceDwordRange(address, inRange) : LoadBranchedDeviceDwordRange(address, inRange);
+            return LoadDeviceDwords(address, inRange);
         }
+
+        private uint[] LoadDeviceDwords(uint address64, IReadOnlyList<uint> allowed) =>
+            _compactMemoryAccess ? LoadDeviceDwordRange(address64, allowed) : LoadBranchedDeviceDwordRange(address64, allowed);
 
         private readonly List<uint> _deviceRangeWordScratch = [];
         private uint _deviceRangePageScratch;
@@ -1746,7 +1782,7 @@ public static partial class Gen5SpirvTranslator
             error = string.Empty;
             var request = _request;
             var dynamicOffset = control.DynamicOffsetRegister is { } register ? LoadS(register) : UInt(0);
-            if (_compactMemoryAccess && TryEmitScalarDeviceRange(instruction, control, dynamicOffset))
+            if (TryEmitScalarDeviceRange(instruction, control, dynamicOffset))
             {
                 return true;
             }
@@ -1877,7 +1913,7 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // A compact program's multi-dword scalar load whose every dword goes through the same device path reads them as one
+        // A multi-dword scalar load whose every dword goes through the same device path reads them as one
         // range: the descriptor is decoded once and the page table is read once or twice instead of once per dword. Planned
         // (flattened) dwords, key reads and bound buffers keep the per-dword path.
         private bool TryEmitScalarDeviceRange(Gen5ShaderInstruction instruction, Gen5ScalarMemoryControl control, uint dynamicOffset)
@@ -1950,7 +1986,7 @@ public static partial class Gen5SpirvTranslator
                         ShiftRightLogical(size, UInt(2)));
                 }
 
-                values = LoadDeviceDwordRange(address, allowed);
+                values = LoadDeviceDwords(address, allowed);
             }
             else
             {
@@ -1958,7 +1994,7 @@ public static partial class Gen5SpirvTranslator
                     Pair64(LoadS(baseRegister), LoadS(baseRegister + 1)),
                     IAdd64(Widen(dynamicOffset), SignedOffset64(control.ImmediateOffsetBytes)));
                 var allowed = Enumerable.Repeat(_module.ConstantBool(true), count).ToArray();
-                values = LoadDeviceDwordRange(And64(address, ULong(DeviceAddressMask & ~3ul)), allowed);
+                values = LoadDeviceDwords(And64(address, ULong(DeviceAddressMask & ~3ul)), allowed);
             }
 
             for (var component = 0; component < count; component++)
@@ -2090,11 +2126,16 @@ public static partial class Gen5SpirvTranslator
                 }
 
                 var aligned = And64(address, ULong(~3ul));
+                if (control.DwordCount == 1)
+                {
+                    StoreV(control.DestinationVectorRegister, LoadDeviceDword(aligned));
+                    return;
+                }
+
+                var words = LoadDeviceDwords(aligned, Enumerable.Repeat(_module.ConstantBool(true), (int)control.DwordCount).ToArray());
                 for (uint index = 0; index < control.DwordCount; index++)
                 {
-                    StoreV(
-                        control.DestinationVectorRegister + index,
-                        LoadDeviceDword(index == 0 ? aligned : IAdd64(aligned, ULong((ulong)index * sizeof(uint)))));
+                    StoreV(control.DestinationVectorRegister + index, words[index]);
                 }
             });
 

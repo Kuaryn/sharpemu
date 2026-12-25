@@ -26,6 +26,8 @@ public sealed class SliceRequestsPoolTests
         var requests = Activator.CreateInstance(RequestsType, nonPublic: true)!;
         foreach (var field in RequestsType.GetFields(InstanceMembers))
         {
+            // A scratch array: each user overwrites the words it asked for.
+            if (field.FieldType == typeof(uint[])) continue;
             Dirty(requests, field);
         }
 

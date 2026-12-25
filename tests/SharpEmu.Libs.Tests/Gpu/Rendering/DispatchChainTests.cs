@@ -122,6 +122,19 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(barriers, HazardBarriers);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SameProgramWritesAcrossAGuestWaitKeepTheBarrier(bool atomic)
+    {
+        var a16 = BufferDescriptor(BufferA, 4, 16);
+        Dispatch(1, [atomic ? Atomic : Written], [a16]);
+        _executor.NoteGuestSync();
+        Dispatch(2, [atomic ? Atomic : Written], [a16]);
+
+        Assert.Equal(2, HazardBarriers);
+    }
+
     // A barrier was dropped and the guest then waited: the first dispatch behind the wait takes the barrier, whatever it
     // touches, so everything left unordered is ordered there. Without the wait nothing does.
     [Theory]
@@ -309,21 +322,43 @@ public sealed class DispatchChainTests : IDisposable
         DispatchWithHiddenAccesses(hidden, calleeFirst);
     }
 
+    // The heap holds sampled images only: such a program reads images nobody can name, writes none of them, and its buffers
+    // are in the snapshot like any other program's.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void BindlessImageAccessesKeepTheBarrierOnEitherSideOfTheChain(bool heapFirst)
+    public void AProgramThatReadsTheHeapSharesTheChain(bool heapFirst)
     {
-        // The heap may read an image written by a previous dispatch, or write an image
-        // the next dispatch reads. Neither image is in the caller's explicit image list.
-        var caller = new ShaderProgramInfo
-        {
-            Stage = ShaderStageKind.Compute,
-            Buffers = [Written],
-            Bindings = new BindingLayout { UsesBindlessHeap = true },
-        };
-        DispatchWithHiddenAccesses(Stage(caller, [BufferDescriptor(BufferB, 4, 16)]), heapFirst);
+        var heap = Stage(HeapReader(Written), [BufferDescriptor(BufferB, 4, 16)]);
+        var ordinary = Stage(Program(ShaderStageKind.Compute, buffers: [Read, Written]),
+            [BufferDescriptor(BufferB, 4, 16), BufferDescriptor(BufferA, 4, 16)]);
+        DispatchStage(1, heapFirst ? heap : ordinary);
+        DispatchStage(2, heapFirst ? ordinary : heap);
+        DispatchStage(3, heap);
+
+        Assert.Equal(1, HazardBarriers);
     }
+
+    // The heap may hold the image the other dispatch writes.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnImageWriteKeepsTheBarrierOnEitherSideOfAHeapReader(bool heapFirst)
+    {
+        var heap = Stage(HeapReader(Written), [BufferDescriptor(BufferB, 4, 16)]);
+        var writer = WithImage(Written, BufferDescriptor(BufferA, 4, 16), written: true);
+        DispatchStage(1, heapFirst ? heap : writer);
+        DispatchStage(2, heapFirst ? writer : heap);
+
+        Assert.Equal(2, HazardBarriers);
+    }
+
+    private static ShaderProgramInfo HeapReader(BufferResourceInfo access) => new()
+    {
+        Stage = ShaderStageKind.Compute,
+        Buffers = [access],
+        Bindings = new BindingLayout { UsesBindlessHeap = true },
+    };
 
     private void DispatchWithHiddenAccesses(ShaderStageResources hidden, bool hiddenFirst)
     {

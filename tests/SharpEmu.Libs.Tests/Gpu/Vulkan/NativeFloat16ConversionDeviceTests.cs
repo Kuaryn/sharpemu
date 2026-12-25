@@ -15,11 +15,11 @@ using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
 // With NativeFloat16Conversions the f16 conversions are OpFConvert under the 16-bit float controls, and the f16 add, subtract,
-// multiply, maximum and median are f16 ops. Each kernel runs translated both ways and must give the same bits: every f32
+// multiply, maximum and median are f16 ops. Each kernel runs translated both ways and must give the same bits, a NaN for a NaN: every f32
 // narrowed (all 2^32 patterns, as x * 1 + -0 through V_FMA_MIXLO_F16), every f16 widened (all 2^16, through V_FMA_MIX_F32 from
 // either half, V_MAX_F16 and V_PK_MAX_F16), the f16 arithmetic over every ordered pair of halves (all 2^32) and, with its
 // modifiers and constants, over every ordered triple of a value set. The narrowing and widening also match System.Half, and a
-// NaN narrows to 0x7E00 with its sign. V_CVT_F16_F32 and V_CVT_F32_F16 (GLSL packing) keep their bits in a module that declares
+// NaN stays a NaN, whose bits the native forms leave to the device. V_CVT_F16_F32 and V_CVT_F32_F16 (GLSL packing) keep their bits in a module that declares
 // the float controls.
 public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fixture, ITestOutputHelper output)
     : IClassFixture<HeadlessVulkanFixture>
@@ -69,8 +69,8 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                 var nan = float.IsNaN(value);
                 var expected = nan ? word & 0xFFFF : BitConverter.HalfToUInt16Bits((Half)value);
                 var integerOk = nan ? expected is 0x7E00 or 0xFE00 : (word & 0xFFFF) == expected;
-                var nativeOk = (nativeWord & 0xFFFF) == expected;
-                if (integerOk && nativeOk && word == nativeWord)
+                var nativeOk = nan ? IsHalfNan(nativeWord) : (nativeWord & 0xFFFF) == expected;
+                if (integerOk && nativeOk && SameHalves(word, nativeWord))
                 {
                     if (nan && expected == 0x7E00) positiveNans++;
                     else if (nan) negativeNans++;
@@ -80,7 +80,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
 
                 integerWrong += integerOk ? 0 : 1;
                 nativeWrong += nativeOk ? 0 : 1;
-                unequal += word == nativeWord ? 0 : 1;
+                unequal += SameHalves(word, nativeWord) ? 0 : 1;
                 if (wrong.Count < 12)
                     wrong.Add($"f32 0x{bits:X8}: expected 0x{expected:X4}, integer 0x{word:X8}, native 0x{nativeWord:X8}");
             }
@@ -111,7 +111,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             Vop1(0, "VCvtF32F16", 14, Gen5Operand.Vector(1))), new byte[count * words * 4], preserveNan: true);
         pair.Dispatch(0, count / Lanes);
         var (integer, native) = pair.Read();
-        AssertSame(integer, native, word => $"f16 0x{word / words:X4} result {word % words}");
+        AssertSame(integer, native, word => $"f16 0x{word / words:X4} result {word % words}", word => word % words is 0 or 1 or 4);
         var payloadsKept = 0;
         for (var bits = 0u; bits < count; bits++)
         {
@@ -138,8 +138,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
     }
 
     // All 2^16 patterns as the f16 sources of V_FMA_MIXLO_F16 and V_FMA_MIXHI_F16 in the shapes the game uses (f32 * f16 + -0,
-    // f32 * f16 + f16, f16 * f32 + -0): their narrowing makes a NaN 0x7E00 with its sign, so the native module widens these
-    // sources without rebuilding the NaN payload. Results: h (low), h (high, from the high half), 2h and h.
+    // f32 * f16 + f16, f16 * f32 + -0). Results: h (low), h (high, from the high half), 2h and h.
     [Fact]
     public void EveryHalfThroughTheNarrowingMixKeepsItsBits()
     {
@@ -154,8 +153,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             Mix("VFmaMixloF16", 12, [Gen5Operand.Source(242), Gen5Operand.Vector(1), Gen5Operand.Vector(5)], new Gen5Vop3pControl(4, 6, 0, 0, false)),
             Mix("VFmaMixloF16", 13, [Gen5Operand.Vector(5), Gen5Operand.Source(242), minusZero], new Gen5Vop3pControl(1, 1, 4, 0, false))),
             new byte[count * words * 4], preserveNan: true);
-        // The only NaN tests left in the native module are the four narrowings'.
-        Assert.Equal(4, CountOpcode(pair.NativeSpirv, (ushort)SpirvOp.IsNan));
+        Assert.Equal(0, CountOpcode(pair.NativeSpirv, (ushort)SpirvOp.IsNan));
         pair.Dispatch(0, count / Lanes);
         var (integer, native) = pair.Read();
         AssertSame(integer, native, word => $"f16 0x{word / words:X4} result {word % words}");
@@ -169,8 +167,8 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                 $"f16 0x{bits:X4}: the other half changed ({Word(0):X8} {Word(1):X8} {Word(2):X8} {Word(3):X8})");
             if (Half.IsNaN(half))
             {
-                Assert.All(results, result => Assert.True(result is 0x7E00 or 0xFE00, $"f16 0x{bits:X4} gave 0x{result:X4}"));
-                negativeNans += results.Count(result => result == 0xFE00);
+                Assert.All(results, result => Assert.True(IsHalfNan(result), $"f16 0x{bits:X4} gave 0x{result:X4}"));
+                negativeNans += results.Count(result => (result & 0x8000) != 0);
                 continue;
             }
 
@@ -180,7 +178,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                 Assert.True(results[index] == expected[index], $"f16 0x{bits:X4} result {index}: 0x{results[index]:X4}, not 0x{expected[index]:X4}");
         }
 
-        output.WriteLine($"{negativeNans} of {4 * 2046} NaN results are 0xFE00");
+        output.WriteLine($"{negativeNans} of {4 * 2046} NaN results are negative");
     }
 
     // Every ordered triple (a, b, c) of the value set, one 64-byte row each: the inputs, then 13 results.
@@ -245,7 +243,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             return index >= count ? $"padding row {index}"
                 : $"({Halves[index / (Halves.Length * Halves.Length)]:X4}, {Halves[index / Halves.Length % Halves.Length]:X4}, " +
                     $"{Halves[index % Halves.Length]:X4}) result {word % (rowBytes / 4) - 3}";
-        });
+        }, word => word % (rowBytes / 4) == 11); // V_FMA_MIX_F32
     }
 
     // Multiply-adds whose product is not an f16: rounding the product first gives another half (here 0), so the native f16 Fma
@@ -412,7 +410,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                 {
                     var expected = BinaryPrimitives.ReadUInt32LittleEndian(integer.AsSpan(word * 4));
                     var actual = BinaryPrimitives.ReadUInt32LittleEndian(native.AsSpan(word * 4));
-                    if (expected == actual) continue;
+                    if (SameHalves(expected, actual)) continue;
                     var bits = first + (uint)(word / words);
                     if (unequal[word % words]++ == 0 || differences.Count < 12)
                         differences.Add($"{names[word % words]} (0x{bits & 0xFFFF:X4}, 0x{bits >> 16:X4}): f32 forms 0x{expected:X8}, f16 0x{actual:X8}");
@@ -428,10 +426,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
     // op_sel and output modifiers and inline and literal constants, and the packed ops with op_sel, op_sel_hi, neg_lo, neg_hi,
     // clamp and constants. Among them are the constants and modifiers that keep the f32 forms (NaN, omod). Without
     // SignedZeroInfNanPreserve for 32 bits the f32 forms may fold x + -x, x - x, x * -0, x + 0 and an operand's negated copy
-    // (fast math), so those results depend on the code around them and are compared only with it. A maximum, minimum or
-    // median with a negated operand keeps the f32 forms, whose NaN result after a float negation has the sign the driver
-    // leaves it (Vulkan keeps no NaN bits: a driver may keep it for -b, -c and drop it for x, -x); a NaN lane of those
-    // is compared without its sign.
+    // (fast math), so those results depend on the code around them and are compared only with it.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -502,9 +497,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         ];
         string[] fastMath = ["mul a -0", "add a -0", "pk_add ab 1.0", "add a -a", "sub a a", "subrev -a -a", "max a -a",
             "pk_add -ab ab", "pk_mul ab -ab", "pk_add ab ab", "pk_add ab -ab", "pk_max ab -ab"];
-        string[] negatedSelection = ["max -a |b|", "max3 -a b |c|", "med3 b a -c", "pk_max -a-b -ca", "pk_max ab -b-c",
-            "max a -a", "pk_max ab -ab"];
-        Assert.All(fastMath.Concat(negatedSelection), name => Assert.Contains(cases, test => test.Name == name));
+        Assert.All(fastMath, name => Assert.Contains(cases, test => test.Name == name));
         const uint first = 40;
         var results = (uint)cases.Length;
         var program = Program(Numbered(
@@ -554,8 +547,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                 var offset = index * rowBytes + 16 + result * 4;
                 var expected = BinaryPrimitives.ReadUInt32LittleEndian(integer.AsSpan(offset));
                 var actual = BinaryPrimitives.ReadUInt32LittleEndian(native.AsSpan(offset));
-                if (negatedSelection.Contains(cases[result].Name) && NanSignless(expected) == NanSignless(actual)) continue;
-                if (expected == actual || unequal[result]++ >= 3) continue;
+                if (SameHalves(expected, actual) || unequal[result]++ >= 3) continue;
                 differences.Add($"{cases[result].Name} ({Halves[index / (Halves.Length * Halves.Length)]:X4}, " +
                     $"{Halves[index / Halves.Length % Halves.Length]:X4}, {Halves[index % Halves.Length]:X4}): " +
                     $"f32 forms 0x{expected:X8}, f16 0x{actual:X8}");
@@ -564,17 +556,6 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
 
         Assert.True(differences.Count == 0, string.Join(", ", unequal.Select((n, i) => (n, i)).Where(c => c.n > 0)
             .Select(c => $"{cases[c.i].Name}: {c.n}")) + Environment.NewLine + string.Join(Environment.NewLine, differences));
-    }
-
-    // A word with the sign bit of each NaN half cleared.
-    private static uint NanSignless(uint word)
-    {
-        foreach (var shift in new[] { 0, 16 })
-        {
-            if (((word >> shift) & 0x7FFF) > 0x7C00) word &= ~(0x8000u << shift);
-        }
-
-        return word;
     }
 
     private static Gen5Vop3Control Modifiers(
@@ -640,7 +621,15 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         return Program(Numbered([.. instructions]));
     }
 
-    private static void AssertSame(byte[] integer, byte[] native, Func<int, string> describe)
+    private static bool IsHalfNan(uint bits) => (bits & 0x7FFF) > 0x7C00;
+
+    // Both halves of two words are equal or both NaN.
+    private static bool SameHalves(uint left, uint right) =>
+        (((left ^ right) & 0xFFFF) == 0 || (IsHalfNan(left) && IsHalfNan(right))) &&
+        ((left ^ right) >> 16 == 0 || (IsHalfNan(left >> 16) && IsHalfNan(right >> 16)));
+
+    // The words hold halves, or an f32 where isFloat says so.
+    private static void AssertSame(byte[] integer, byte[] native, Func<int, string> describe, Func<int, bool>? isFloat = null)
     {
         if (integer.AsSpan().SequenceEqual(native)) return;
         var differences = new List<string>();
@@ -650,10 +639,13 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             var expected = BinaryPrimitives.ReadUInt32LittleEndian(integer.AsSpan(word * 4));
             var actual = BinaryPrimitives.ReadUInt32LittleEndian(native.AsSpan(word * 4));
             if (expected == actual) continue;
+            if (isFloat?.Invoke(word) == true
+                    ? float.IsNaN(BitConverter.UInt32BitsToSingle(expected)) && float.IsNaN(BitConverter.UInt32BitsToSingle(actual))
+                    : SameHalves(expected, actual)) continue;
             if (count++ < 8) differences.Add($"{describe(word)}: integer conversions 0x{expected:X8}, native 0x{actual:X8}");
         }
 
-        Assert.Fail($"{count} words differ, first:{Environment.NewLine}{string.Join(Environment.NewLine, differences)}");
+        Assert.True(count == 0, $"{count} words differ, first:{Environment.NewLine}{string.Join(Environment.NewLine, differences)}");
     }
 
     // One kernel translated with the integer conversions and with the native ones, each with a copy of the buffer.

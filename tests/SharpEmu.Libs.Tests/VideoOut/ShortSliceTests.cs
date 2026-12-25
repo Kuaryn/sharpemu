@@ -60,7 +60,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         internal void Add(int position, bool dispatch = false) => AsProducer(() => _enqueue(new Marker(position, dispatch), !dispatch));
         internal void Add(AgcExports.DeferredWork work) => AsProducer(() => _enqueue(work, work is not AgcExports.GlobalBarrierWork && !work.IsDispatch));
         internal void Call(Action action) => AsProducer(() => _post(action, "test"));
-        internal void BetweenSegments(Action action) => AsProducer(() => ThreadType.GetMethod("PostBetweenSegments")!.Invoke(_thread, [action, "test"]));
+        internal void BetweenSegments(Action action) => AsProducer(() => ThreadType.GetMethod("PostBetweenSegments")!.Invoke(_thread, [action, false, "test"]));
         internal void BindToPresenter() => _presenter.SetField("_commandThread", _thread);
         internal void AsProducer(Action emit) => PresenterUnderTest.AsCommandProducer(_thread, emit);
         internal void Write(ulong address, byte value) => AsProducer(() => ThreadType.GetMethod("PostOwnedWrite")!.Invoke(_thread, [address, new[] { value }, false]));
@@ -220,6 +220,60 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             Assert.Equal(7, cutter.Run());
             Assert.Equal(enabled ? 0 : 3, inline);
             Assert.Equal(2, presenter.Harness.Read(label, 1)[0]);
+            presenter.Harness.Scheduler.Finish();
+        });
+    }
+
+    // Posts the render thread runs between segments (a guest submission's start) no longer end a short slice: single draws
+    // between them are recorded on a worker, and each post still runs after the draws before it and before the ones after.
+    [Fact]
+    public void SingleDrawsBetweenPostsAreRecordedOnAWorkerWithThePostsInOrder()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var label = presenter.Harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        presenter.Run(() =>
+        {
+            var inline = 0;
+            using var cutter = new Cutter(presenter, record: work =>
+            {
+                inline++;
+                translation.RunDeferred(work);
+            });
+            cutter.BindToPresenter();
+            var enabled = presenter.GetField<object?>("_workers") is not null;
+            var type = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDrawWork", BindingFlags.NonPublic)!;
+            AgcExports.DeferredWork Draw(long sequence) => (AgcExports.DeferredWork)Activator.CreateInstance(type, new ResolvedDraw { Sequence = sequence })!;
+            var posts = new List<long>();
+            cutter.Write(label, 1);
+            cutter.Call(() => posts.Add(translation.PendingWrites!.Released));
+            cutter.Add(Draw(3));
+            cutter.BetweenSegments(() => posts.Add(translation.PendingWrites!.Released));
+            cutter.Add(Draw(5));
+            cutter.BetweenSegments(() => posts.Add(translation.PendingWrites!.Released));
+            cutter.Add(Draw(7));
+            cutter.Call(() => posts.Add(translation.PendingWrites!.Released));
+            cutter.Write(label, 2);
+            var slices = cutter.Cut();
+            if (enabled)
+            {
+                var slice = Assert.Single(slices);
+                Assert.Equal(5, slice.Count);
+                Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(5)));
+            }
+            else Assert.Empty(slices);
+            Assert.Equal(9, cutter.Run());
+            Assert.Equal(enabled ? 0 : 3, inline);
+            Assert.Equal(4, posts.Count);
+            Assert.True(posts[0] < 3);
+            // The calls run once the one segment is submitted, each with the writes before it released.
+            Assert.Equal([3L, 5L, 7L], posts.Skip(1));
+            Assert.Equal(2, presenter.Harness.Read(label, 1)[0]);
+            presenter.SetField("_commandThread", null!);
             presenter.Harness.Scheduler.Finish();
         });
     }

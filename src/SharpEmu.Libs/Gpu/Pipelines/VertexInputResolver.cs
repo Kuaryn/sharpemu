@@ -364,19 +364,8 @@ public static class VertexInputResolver
             var format = (attribute >> 5) & 0x1FFu;
             var offset = (attribute >> 14) & 0xFFFu;
             var fetchIndex = (attribute >> 26) & 0x1u;
-            var descriptor = BufferDescriptorWords.From(tables.Words.AsSpan(
-                tables.AttributeCount + (int)(index - tables.FirstBuffer) * VertexTableWords.DescriptorWords, VertexTableWords.DescriptorWords));
-            if (format != 0)
-            {
-                var bufferFormat = format >> 2;
-                var channels = (format & 0x3u) + 1u;
-                descriptor = descriptor with
-                {
-                    Word3 = (descriptor.Word3 & ~((0x7Fu << 12) | 0xFFFu)) |
-                            ((bufferFormat & 0x7Fu) << 12) |
-                            DestinationSelectForChannels(channels),
-                };
-            }
+            var descriptor = WithAttributeFormat(BufferDescriptorWords.From(tables.Words.AsSpan(
+                tables.AttributeCount + (int)(index - tables.FirstBuffer) * VertexTableWords.DescriptorWords, VertexTableWords.DescriptorWords)), format);
 
             if (offset != 0)
             {
@@ -395,6 +384,12 @@ public static class VertexInputResolver
 
         return resources;
     }
+
+    // A format of the attribute table replaces the one of the buffer.
+    internal static BufferDescriptorWords WithAttributeFormat(BufferDescriptorWords descriptor, uint format) => format == 0 ? descriptor : descriptor with
+    {
+        Word3 = (descriptor.Word3 & ~((0x7Fu << 12) | 0xFFFu)) | (((format >> 2) & 0x7Fu) << 12) | DestinationSelectForChannels((format & 0x3u) + 1u),
+    };
 
     // Attributes with one stride and fetch rate whose bases lie within one record share a buffer.
     public static VertexInputBuffer[] MergeBuffers(List<VertexAttributeResource> resources, ulong shaderAddress)

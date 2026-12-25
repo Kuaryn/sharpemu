@@ -16,8 +16,9 @@ public sealed class ScalarDataReadPolicyTests
         Vop3(24, "VSubF32", 1, Gen5Operand.Scalar(107), Gen5Operand.Scalar(18)),
         Vop3(32, "VSubF32", 2, Gen5Operand.Scalar(19), Gen5Operand.Scalar(16)), EndProgram(40));
 
-    private static ShaderResourcePlan Plan(Gen5ShaderProgram program, bool enabled, ShaderStage stage = ShaderStage.Compute) =>
-        ShaderResourcePlan.Extract(program, stage, Hash, 0, 2, scalarDataOnDevice: enabled);
+    private static ShaderResourcePlan Plan(Gen5ShaderProgram program, bool enabled, ShaderStage stage = ShaderStage.Compute, uint userDataCount = 2,
+        bool bindlessHeap = false) =>
+        ShaderResourcePlan.Extract(program, stage, Hash, 0, userDataCount, bindlessHeap: bindlessHeap, scalarDataOnDevice: enabled);
 
     [Fact]
     public void SixBoundsWordsUseOneExactGpuRangeWithoutHostDataReads()
@@ -115,5 +116,89 @@ public sealed class ScalarDataReadPolicyTests
         Assert.Equal(27ul, range.Size);
         plan.CompileEvaluatorNow();
         Assert.Equal(range, Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, Inputs([0x1003, 0]))));
+    }
+
+    [Fact]
+    public void DataBehindALoadedPointerStaysOnTheDeviceWithARangeFromItsPointer()
+    {
+        // The word at s0 + 64 is the shader's own already, so the program cannot replay (without it the host keeps all three
+        // words: MemoryDependentPointersStillUseTheHostPlan).
+        var plan = Plan(Program(ScalarLoad(0, 0, 4, 2, immediateOffset: 8), ScalarLoad(8, 4, 16, 3),
+            Vop1(16, "VMovB32", 0, Gen5Operand.Scalar(16)), ScalarLoad(20, 0, 20, immediateOffset: 64),
+            Vop1(28, "VMovB32", 1, Gen5Operand.Scalar(20)), EndProgram(32)), true);
+        Assert.Equal([8u, 12u], plan.TableReads.Select(read => plan.Memory[read.Value.MemoryIndex].Offset));
+        Assert.Contains(plan.DeviceAddressRanges, range => range is { Plannable: true, Bounded: true, FirstByte: 0, EndByte: 12 });
+        Assert.True(plan.DeviceAddressReadsBounded);
+    }
+
+    [Fact]
+    public void ABranchOnAWordTheShaderReadsIsUndecidedOnTheHost()
+    {
+        var plan = Plan(Program(ScalarLoad(0, 0, 4), Sopc(8, "SCmpEqU32", Gen5Operand.Scalar(4), Operand(0)),
+            Branch(12, "SCbranchScc1", 1), Vop1(16, "VMovB32", 0, Gen5Operand.Scalar(4)), ScalarLoad(20, 0, 20, immediateOffset: 64),
+            Vop1(28, "VMovB32", 1, Gen5Operand.Scalar(20)), EndProgram(32)), true);
+        Assert.Empty(plan.TableReads);
+        Assert.Empty(plan.ResourceBranches);
+    }
+
+    [Fact]
+    public void ACountInAGlobalAccessOffsetStaysOnTheDevice()
+    {
+        // The host uses an address access's base alone; its offset is bounded without a value.
+        var plan = Plan(Program(ScalarLoad(0, 0, 4, immediateOffset: 216), MoveVectorFromScalar(8, 0, 4),
+            GlobalAccess(12, "GlobalLoadDword", 0), EndProgram(20)), true);
+        Assert.Empty(plan.TableReads);
+    }
+
+    [Fact]
+    public void WordsInAnAddressTheHostCannotEvaluateStayOnTheDevice()
+    {
+        // s8:s9 is a pointer lane 0 chose from data: neither the word nor the V# word it adds is a base the host reads.
+        var program = Program(ScalarLoad(0, 0, 4, immediateOffset: 216), ScalarLoad(8, 0, 12, 4, immediateOffset: 40),
+            ScalarBufferLoad(16, 12, 5), ReadFirstLane(24, 6, 20),
+            Sop2(28, "SAddU32", 8, Gen5Operand.Scalar(6), Gen5Operand.Scalar(4)),
+            Sop2(32, "SAddU32", 9, Gen5Operand.Scalar(6), Gen5Operand.Scalar(5)),
+            MoveVector(36, 0, 0), GlobalAccess(40, "GlobalLoadDword", 8), EndProgram(48));
+        var plan = Plan(program, true);
+        Assert.Equal([40u, 44u, 48u, 52u], plan.TableReads.Select(read => plan.Memory[read.Value.MemoryIndex].Offset).Order());
+        Assert.DoesNotContain(plan.TableReads, read => read.Value.Kind == ScalarValueKind.ScalarBufferWord);
+        Assert.Contains(plan.DeviceAddressRanges, range => !range.Plannable);
+    }
+
+    [Fact]
+    public void ABaseTheHostEvaluatesAndDescriptorWordsStillUseTheHostPlan()
+    {
+        var plan = Plan(Program(ScalarLoad(0, 0, 4, 2), MoveVector(8, 0, 0), GlobalAccess(12, "GlobalLoadDword", 4),
+            ScalarLoad(20, 0, 8, 4, immediateOffset: 16), BufferLoad(28, 8), EndProgram(36)), true);
+        Assert.Equal(6, plan.TableReads.Count);
+        Assert.All(plan.DeviceAddressRanges, range => Assert.True(range.Plannable));
+    }
+
+    [Fact]
+    public void DataBehindAPointerALoopKeepsStaysOnTheDevice()
+    {
+        // The loop header merges the pointer with itself.
+        var plan = Plan(Program(ScalarLoad(0, 0, 4, 2, immediateOffset: 8), ScalarLoad(8, 0, 20, immediateOffset: 64),
+            Vop1(16, "VMovB32", 1, Gen5Operand.Scalar(20)), MoveScalar(20, 7, 0),
+            Sop2(24, "SAddU32", 7, Gen5Operand.Scalar(7), Operand(1)), ScalarLoad(28, 4, 16, immediateOffset: 36),
+            Vop1(36, "VMovB32", 0, Gen5Operand.Scalar(16)), Sopc(40, "SCmpLtU32", Gen5Operand.Scalar(7), Operand(4)),
+            Branch(44, "SCbranchScc1", -6), EndProgram(48)), true);
+        Assert.Equal([8u, 12u], plan.TableReads.Select(read => plan.Memory[read.Value.MemoryIndex].Offset));
+        Assert.Contains(plan.DeviceAddressRanges, range => range is { Plannable: true, FirstByte: 36, EndByte: 40 });
+    }
+
+    [Fact]
+    public void AWordInTheIndexOfAHeapRecordStaysOnTheDevice()
+    {
+        // s8:s9 points at a base added to the lane's record index; the host resolves the records from the heap's V# alone.
+        var lane = ResourceTrackerTests.LaneIndexedImageProgram().Instructions;
+        var program = Program([.. lane.TakeWhile(instruction => instruction.Pc < 40),
+            ScalarLoad(40, 8, 5, immediateOffset: 52), Sop2(48, "SAddU32", 106, Gen5Operand.Scalar(106), Gen5Operand.Scalar(5)),
+            ScalarBufferLoad(52, 16, destination: 0, count: 8, dynamicOffsetRegister: 106), Image(60, "ImageSample", 0, 24),
+            EndProgram(68)]);
+        var plan = Plan(program, true, userDataCount: 10, bindlessHeap: true);
+        Assert.Single(plan.HeapRecords);
+        Assert.Empty(plan.TableReads);
+        Assert.True(Assert.Single(plan.DeviceAddressRanges) is { Plannable: true, FirstByte: 52, EndByte: 56 });
     }
 }

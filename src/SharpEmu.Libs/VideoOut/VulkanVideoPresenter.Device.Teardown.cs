@@ -10,14 +10,24 @@ internal static unsafe partial class VulkanVideoPresenter
     {
         private void DisposeVulkan()
         {
+            _translation?.CancelProgramPrefetch();
             if (!_vulkanReady)
             {
+                _translation?.StopProgramPrefetch();
                 _xess?.Dispose();
                 _xess = null;
                 return;
             }
 
-            ShutdownScheduler();
+            try
+            {
+                ShutdownScheduler();
+            }
+            finally
+            {
+                // Drain the command thread before taking the cache gate to join the speculative workers.
+                _translation?.StopProgramPrefetch();
+            }
             _occlusionQueries?.Dispose();
             _lodStatistics?.Dispose();
             _occlusionQueries = null;

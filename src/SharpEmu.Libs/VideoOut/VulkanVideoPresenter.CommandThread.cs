@@ -82,6 +82,9 @@ internal static partial class VulkanVideoPresenter
             public long OrderPoint;
             public bool Sync;
             public bool CarryableCall;
+            // A call that annotates the recording and may run after later draws of its queue.
+            public bool MovableCall;
+            public bool Publishes;
             public string? Label;
             public volatile bool Done;
             public Exception? Failure;
@@ -339,17 +342,19 @@ internal static partial class VulkanVideoPresenter
         // any work must not interrupt rendering for the preceding queue.
         private Item? _pendingContext;
 
-        public void PostSubmissionContext(Action action, [CallerMemberName] string caller = "")
+        public void PostSubmissionContext(Action action, bool sameQueue = false, [CallerMemberName] string caller = "")
         {
             EnsureProducerThread();
-            _pendingContext = new Item { Kind = Kind.Call, Action = action, CarryableCall = true, Label = caller };
+            // A context replaced before it was queued leaves its queue change to this one.
+            _pendingContext = new Item { Kind = Kind.Call, Action = action, CarryableCall = true, MovableCall = sameQueue && _pendingContext is null or { MovableCall: true }, Label = caller };
         }
 
         // An asynchronous call eligible for storage beside the preceding slice. It still cuts recording.
-        public void PostBetweenSegments(Action action, [CallerMemberName] string caller = "")
+        // A call that publishes (a flush) ends a slice that holds a store: the guest may answer the label it reads there.
+        public void PostBetweenSegments(Action action, bool publishes = false, [CallerMemberName] string caller = "")
         {
             Presenter.NotePost(caller);
-            Enqueue(new Item { Kind = Kind.Call, Action = action, CarryableCall = true, Label = caller });
+            Enqueue(new Item { Kind = Kind.Call, Action = action, CarryableCall = true, MovableCall = true, Publishes = publishes, Label = caller });
         }
 
         public void Run(Action action, [CallerMemberName] string caller = "")
@@ -1173,6 +1178,7 @@ internal static partial class VulkanVideoPresenter
                 {
                     var cutting = _cutting ??= new RenderSlice();
                     cutting.Items.Add(item);
+                    cutting.HoldsStore |= item.Kind == Kind.Write;
                     if (item.Kind == Kind.Write && ++cutting.Stores < SliceItems)
                     {
                         continue;
@@ -1210,6 +1216,16 @@ internal static partial class VulkanVideoPresenter
                         slicesAhead++;
                     }
 
+                    continue;
+                }
+
+                // Such a call does not end the slice: the join runs it once the segment it falls in is submitted. A label
+                // completes with that later recording, and draws around a guest submission's start share one segment.
+                if (item.MovableCall && _cutting is not null && !(item.Publishes && _cutting.HoldsStore))
+                {
+                    item.OrderPoint = _cutting.Items[^1].OrderPoint;
+                    _cutting.Items.Add(item);
+                    _cutting.Stores++;
                     continue;
                 }
 
@@ -1363,7 +1379,8 @@ internal static partial class VulkanVideoPresenter
                     var item = slice.Items[i];
                     if (item.Work is not { } work)
                     {
-                        LandSliceStore(item, segment.Requests.Stores[landed++]);
+                        if (item.Kind == Kind.Call) Execute(item);
+                        else LandSliceStore(item, segment.Requests.Stores[landed++]);
                         CompleteItem(item);
                         continue;
                     }
@@ -1377,15 +1394,28 @@ internal static partial class VulkanVideoPresenter
                 return;
             }
 
-            // Pending writes retire monotonically. Publish the last item only after releasing the whole prefix.
-            translation.ReleaseJoined(segment.ReleaseTo);
-            if (segment.Requests.Stores.Count != 0)
+            // Pending writes retire monotonically. A call sees the writes of the items before it released, and the last item
+            // is published only after the whole prefix.
+            if (segment.Calls == 0) translation.ReleaseJoined(segment.ReleaseTo);
+            if (segment.Calls != 0 || segment.Requests.Stores.Count != 0)
             {
                 var landed = 0;
+                var before = 0L;
                 for (var i = segment.First; i < end; i++)
                 {
-                    if (slice.Items[i].Kind == Kind.Write) LandSliceStore(slice.Items[i], segment.Requests.Stores[landed++]);
+                    var item = slice.Items[i];
+                    if (item.Work is { } work)
+                    {
+                        before = Math.Max(before, AgcExports.CommandStreamTranslation.ReleaseSequence(work));
+                        continue;
+                    }
+
+                    if (segment.Calls != 0) translation.ReleaseJoined(before);
+                    if (item.Kind == Kind.Call) Execute(item);
+                    else LandSliceStore(item, segment.Requests.Stores[landed++]);
                 }
+
+                if (segment.Calls != 0) translation.ReleaseJoined(segment.ReleaseTo);
             }
 
             var last = slice.Items[end - 1];

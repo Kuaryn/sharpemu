@@ -399,10 +399,6 @@ public sealed class ShaderCompileRequest
     public bool SupportsNonUniformSampledImageIndexing { get; init; }
     public bool ShaderSignedZeroInfNanPreserveFloat32Supported { get; init; }
 
-    // A module may declare round-to-nearest-even 32-bit float operations (shaderRoundingModeRTEFloat32); the native BVH
-    // box planes need it.
-    public bool ShaderRoundingModeRteFloat32Supported { get; init; }
-
     // The device bounds every storage buffer access by its descriptor's range and reads zero past it (robustBufferAccess2),
     // so a guest buffer load needs no bounds check of its own.
     public bool RobustBufferAccess2 { get; init; }

@@ -341,7 +341,8 @@ public sealed partial class ResourceTracker
         return false;
     }
 
-    private bool HasUndefinedOrigin(ScalarValue value, string opcodePrefix)
+    // One walk over the value's operands, whichever prefix the undefined origin has.
+    private bool HasUndefinedOrigin(ScalarValue value, params ReadOnlySpan<string> opcodePrefixes)
     {
         var seen = new HashSet<ScalarValue>();
         var pending = new Stack<ScalarValue>();
@@ -354,11 +355,15 @@ public sealed partial class ResourceTracker
                 continue;
             }
 
-            if (current.Kind == ScalarValueKind.Undefined &&
-                _graph.TryGetUndefinedOrigin(current, out var origin) &&
-                origin.Opcode.StartsWith(opcodePrefix, StringComparison.Ordinal))
+            if (current.Kind == ScalarValueKind.Undefined && _graph.TryGetUndefinedOrigin(current, out var origin))
             {
-                return true;
+                foreach (var opcodePrefix in opcodePrefixes)
+                {
+                    if (origin.Opcode.StartsWith(opcodePrefix, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
             }
 
             foreach (var operand in current.Operands)
@@ -1274,10 +1279,7 @@ public sealed partial class ResourceTracker
                 access.Handle is { Kind: ScalarValueKind.BufferHandle } writeHandle)
             {
                 var writeSource = MakeSource(writeHandle, 4, false, false, memory.Pc);
-                if (writeSource.Dwords.Any(dword =>
-                    HasUndefinedOrigin(dword, "VAdd3U32") ||
-                    HasUndefinedOrigin(dword, "VCvtU32F32") ||
-                    HasUndefinedOrigin(dword, "VRcpIflagF32")))
+                if (writeSource.Dwords.Any(dword => HasUndefinedOrigin(dword, "VAdd3U32", "VCvtU32F32", "VRcpIflagF32")))
                 {
                     MarkRuntimeDescriptor(memory, deviceFormatStore);
                     return;

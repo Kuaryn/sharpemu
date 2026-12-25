@@ -30,7 +30,7 @@ public sealed partial class ShortSliceTests
             for (var group = 0; group < 3; group++)
             {
                 for (var i = 0; i < 17; i++) cutter.Add(group * 17 + i);
-                cutter.BetweenSegments(static () => { });
+                cutter.Call(static () => { });
             }
 
             var slices = cutter.Cut();

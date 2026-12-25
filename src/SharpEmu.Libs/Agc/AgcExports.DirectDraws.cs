@@ -348,6 +348,21 @@ public static partial class AgcExports
 
                 digest.AddDescriptors(state.Vertex!.Table, words);
                 if (state.Pixel is { } pixel) digest.AddDescriptors(pixel.Table, words + pixel.WordOffset);
+                if (state.VertexInput is { } input)
+                {
+                    input.AddKey(ref digest, words + input.WordOffset);
+                    // The offsets RenderExecutor.ResolveVertexOffset and ResolveInstanceOffset give the general path.
+                    var scalars = banks.Shader.Vertex.GeometryUserScalars.ValueSpan(UserScalarRegisters.Capacity);
+                    var registers = source == DrawOffsetSource.IndirectArguments;
+                    if (registers ? indexed ? indexedArguments.BaseVertexInRegister : autoArguments.FirstVertexInRegister : banks.UserConfig.IndexOffset == 0)
+                    {
+                        if (indexed) draw.VertexOffset += (int)input.VertexOffset(scalars);
+                        else draw.FirstVertex += input.VertexOffset(scalars);
+                    }
+
+                    if (!registers || (indexed ? indexedArguments.FirstInstanceInRegister : autoArguments.FirstInstanceInRegister)) draw.FirstInstance += input.InstanceOffset(scalars);
+                }
+
                 var key = digest.Key;
                 var variant = state.Last;
                 if (variant is null || variant.Key != key)
@@ -356,7 +371,7 @@ public static partial class AgcExports
                     if (variant is null)
                     {
                         DirectDrawTally.Unlearned.Increment();
-                        candidate = new DirectCandidate(state, key, new ReadOnlySpan<uint>(words, state.WordCount).ToArray());
+                        candidate = new DirectCandidate(state, key, new ReadOnlySpan<uint>(words, state.WordCount).ToArray()) { Offsets = (draw.VertexOffset, draw.FirstVertex, draw.FirstInstance) };
                         return false;
                     }
 
@@ -401,6 +416,8 @@ public static partial class AgcExports
                 var scalars = banks.Shader.Vertex.GeometryUserScalars.ValueSpan(vertex.UserDataWords);
                 if (!_owner._host.TryEvaluateDirect(vertex.Table, scalars, vertex.ShaderBase, words, _registers)) return false;
                 scalars.CopyTo(new Span<uint>(words + vertex.UserDataOffset, vertex.UserDataWords));
+                if (state.VertexInput is { AttributeCount: not 0 } input &&
+                    !_owner._host.TryEvaluateDirect(input, banks.Shader.Vertex.GeometryUserScalars.ValueSpan(UserScalarRegisters.Capacity), words + input.WordOffset)) return false;
                 if (state.Pixel is not { } pixel) return true;
                 scalars = banks.Shader.Pixel.UserScalars.ValueSpan(pixel.UserDataWords);
                 if (!_owner._host.TryEvaluateDirect(pixel.Table, scalars, pixel.ShaderBase, words + pixel.WordOffset, _registers)) return false;

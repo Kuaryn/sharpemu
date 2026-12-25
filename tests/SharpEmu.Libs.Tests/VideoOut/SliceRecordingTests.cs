@@ -235,6 +235,9 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, heap, pixelActive: false)));
         Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(heap, heap, kind: ResolvedDrawKind.Skipped)));
 
+        // Workers record heap-reading draws themselves unless SHARPEMU_HEAP_WORKERS=0 sends them to the joiner.
+        if (Environment.GetEnvironmentVariable("SHARPEMU_HEAP_WORKERS") != "0") return;
+
         var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
         var items = (IList)SliceType.GetField("Items")!.GetValue(slice)!;
         var itemType = items.GetType().GetGenericArguments()[0];
@@ -306,6 +309,132 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal("frontend image preparation", exception.Message);
         Assert.True(exception.Resumable);
     }
+
+    [Fact]
+    public void WorkerRecordsAHeapStageAndOrdersHeapImageWritesWithinTheSameSegment()
+    {
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
+        var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+        SetHostField(host, "_worker", true);
+        SetHostField(host, "_presenter", presenter);
+        using var scheduler = NewActiveScheduler(new FakeTickDevice { CompleteOnSubmit = true });
+        var workerBuffer = scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+        scheduler.BeginRecording(workerBuffer);
+        SetHostField(host, "_workerBuffer", workerBuffer);
+        var barriers = new List<MemoryBarrierRequest>();
+        scheduler.MemoryBarrierRecorder = (_, barrier) => barriers.Add(barrier);
+        var preparationType = PresenterUnderTest.RecordingHostType.GetNestedType("RenderPreparation", BindingFlags.NonPublic)!;
+        SetHostField(host, "_preparation", Activator.CreateInstance(preparationType, [host])!);
+        var heap = new BindlessHeapDescriptor(Sampler: false, Base: 0x1_0000_0000, Records: 4096, Stride: 32);
+        var program = new ShaderProgramInfo
+        {
+            Resources = new SpecializedResourceInfo(),
+            Bindings = new BindingLayout { UsesBindlessHeap = true, HeapViewCount = 1 },
+        };
+        var stage = new ShaderStageResources(program, new ResourceSnapshot { Heaps = [heap] });
+        object NewSegment()
+        {
+            var segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
+            SetHostField(host, "_segment", segment);
+            var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            BeginHeapItem(host, requests);
+            return requests;
+        }
+
+        IList HeapViews(object requests) => (IList)requests.GetType().GetField("HeapViews")!.GetValue(requests)!;
+        SerialRequiredException Prepare() => Assert.Throws<SerialRequiredException>(() => ((IRenderHost)host).PrepareBindings(stage));
+
+        // No heap set yet: the render thread records the stage.
+        var requests = NewSegment();
+        var serial = Prepare();
+        Assert.Equal("bindless heap", serial.Message);
+        Assert.False(serial.Boundary);
+        Assert.Empty(HeapViews(requests));
+
+        // With the set, the worker records the stage without knowing the heap's run and notes the heap once for the join.
+        PresenterUnderTest.PresenterType.GetField("_heapReadySet", PresenterUnderTest.InstanceMembers)!.SetValue(presenter, 0x77UL);
+        _ = Record.Exception(() => ((IRenderHost)host).PrepareBindings(stage));
+        BeginHeapItem(host, requests);
+        Assert.IsNotType<SerialRequiredException>(Record.Exception(() => ((IRenderHost)host).PrepareBindings(stage)));
+        Assert.Equal(heap, Assert.Single(HeapViews(requests)));
+        Assert.Equal(0x77UL, (ulong)requests.GetType().GetField("HeapSet")!.GetValue(requests)!);
+
+        // An earlier item wrote an image the heap holds. The dependent stage stays in the same recording.
+        var image = (CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage));
+        image.HeapChanged = static _ => { };
+        requests = NewSegment();
+        var images = (List<ImageSliceUse>)requests.GetType().GetField("Images")!.GetValue(requests)!;
+        images.Add(new ImageSliceUse(default, image, new ImageRequest { Role = ImageRole.StorageImage }));
+        var checkWrite = PresenterUnderTest.RecordingHostType.GetMethod("CheckHeapImageWrite", PresenterUnderTest.InstanceMembers)!;
+        checkWrite.Invoke(host, [image]);
+        BeginHeapItem(host, requests);
+        Assert.IsNotType<SerialRequiredException>(Record.Exception(() => ((IRenderHost)host).PrepareBindings(stage)));
+        Assert.Single(HeapViews(requests));
+        _ = workerBuffer.Handle;
+        var raw = Assert.Single(barriers);
+        Assert.Equal(new MemoryBarrierRequest(PipelineStageFlags.AllCommandsBit,
+            PipelineStageFlags.AllGraphicsBit | PipelineStageFlags.ComputeShaderBit,
+            AccessFlags.MemoryWriteBit, AccessFlags.ShaderReadBit), raw);
+
+        // A sampled use is no write, and the item's own write is prepared before the item, as on the render thread.
+        requests = NewSegment();
+        images = (List<ImageSliceUse>)requests.GetType().GetField("Images")!.GetValue(requests)!;
+        images.Add(new ImageSliceUse(default, image, new ImageRequest { Role = ImageRole.Texture }));
+        BeginHeapItem(host, requests);
+        images.Add(new ImageSliceUse(default, image, new ImageRequest { Role = ImageRole.StorageImage }));
+        _ = Record.Exception(() => ((IRenderHost)host).PrepareBindings(stage));
+        Assert.Single(HeapViews(requests));
+
+        // A later item's write also stays in this recording and waits for the shader read.
+        BeginHeapItem(host, requests);
+        checkWrite.Invoke(host, [(CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage))]);
+        checkWrite.Invoke(host, [image]);
+        _ = workerBuffer.Handle;
+        Assert.Contains(barriers, barrier => (barrier.SourceAccess & AccessFlags.ShaderReadBit) != 0 &&
+            (barrier.DestinationAccess & AccessFlags.MemoryWriteBit) != 0);
+
+        // Before any heap stage a write to a held image is allowed and remembered for the join's check.
+        requests = NewSegment();
+        checkWrite.Invoke(host, [image]);
+        Assert.Contains(image, (IEnumerable<CachedImage>)requests.GetType().GetField("HeapHeldWrites")!.GetValue(requests)!);
+
+        // An alias can require a new descriptor or an image copy at the next heap read.
+        image.KeptAlias = (CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage));
+        requests = NewSegment();
+        checkWrite.Invoke(host, [image]);
+        BeginHeapItem(host, requests);
+        Assert.True(Prepare().Boundary);
+        Assert.Empty(HeapViews(requests));
+        scheduler.EndDiscardedRecording(workerBuffer);
+        scheduler.DiscardRecording(workerBuffer);
+    }
+
+    [Fact]
+    public void ASegmentsHeapRunsAndViewsStayLiveUntilTheTickThatSubmitsIt()
+    {
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
+        var region = new BindlessHeapViewTable.Region
+        {
+            Heap = new BindlessHeapDescriptor(Sampler: false, Base: 0x1000, Records: 4, Stride: 32),
+            View = new HeapView(First: 8, Stride: 32, FieldOffset: 0, Records: 4),
+            Length = 4,
+            LastUsedTick = 5,
+        };
+        var regions = (List<BindlessHeapViewTable.Region>)PresenterUnderTest.PresenterType.GetField("_segmentHeapRegions", PresenterUnderTest.InstanceMembers)!.GetValue(presenter)
+            ?? new List<BindlessHeapViewTable.Region>();
+        PresenterUnderTest.PresenterType.GetField("_segmentHeapRegions", PresenterUnderTest.InstanceMembers)!.SetValue(presenter, regions);
+        regions.Add(region);
+        PresenterUnderTest.PresenterType.GetField("_heapLastBoundTick", PresenterUnderTest.InstanceMembers)!.SetValue(presenter, 6UL);
+
+        PresenterUnderTest.PresenterType.GetMethod("NoteSegmentHeapSubmitted", PresenterUnderTest.InstanceMembers)!.Invoke(presenter, [9UL]);
+
+        Assert.Equal(9UL, region.LastUsedTick);
+        Assert.Equal(9UL, (ulong)PresenterUnderTest.PresenterType.GetField("_heapLastBoundTick", PresenterUnderTest.InstanceMembers)!.GetValue(presenter)!);
+        Assert.Empty(regions);
+    }
+
+    private static void BeginHeapItem(object host, object requests) =>
+        PresenterUnderTest.RecordingHostType.GetMethod("BeginHeapItem", PresenterUnderTest.InstanceMembers)!.Invoke(host, [requests]);
 
     [Fact]
     public void SliceHazards_FirstAccessNeedsNoBarrierAndRepeatedShaderWritesDo()

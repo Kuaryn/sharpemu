@@ -930,6 +930,98 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A title that changes its render size keeps the depth buffers of both sizes over one stencil plane: a view that fits
+    // both planes reads the one written last.
+    [Fact]
+    public void AStencilViewOfDepthsOfTwoSizes_ReadsTheOneWrittenLast()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var plane = address + 0xd000;
+        var large = PlaneDepth(address + 0xa000, plane, new Extent3D(8, 1, 1));
+        var small = PlaneDepth(address + 0xb000, plane);
+        ImageRequest View() => LinearRequest(plane, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+        ResourceSlotIdentifier Owner()
+        {
+            var serial = View();
+            var found = harness.Images.FindImage(ref serial, false);
+            var slice = View();
+            Assert.True(harness.Images.TryFindImageForSlice(ref slice, false, out var foundForSlice));
+            Assert.Equal(found, foundForSlice);
+            return harness.Image(found).DepthOwner;
+        }
+
+        var largeId = harness.Acquire(ref large);
+        ClearStencilPlane(harness, largeId, 0x11);
+        Assert.Equal(largeId, Owner());
+
+        var smallId = harness.Acquire(ref small);
+        Assert.NotEqual(largeId, smallId);
+        ClearStencilPlane(harness, smallId, 0x22);
+        Assert.Equal(smallId, Owner());
+
+        // The larger depth is drawn again: a binding that remembers the smaller one's record looks it up anew.
+        var generation = harness.Images.LookupGeneration;
+        Assert.Equal(largeId, harness.Acquire(ref large));
+        ClearStencilPlane(harness, largeId, 0x33);
+        Assert.NotEqual(generation, harness.Images.LookupGeneration);
+        Assert.Equal(largeId, Owner());
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // The depth written last is replaced (its memory becomes a depth without stencil or a colour image) while a depth of
+    // another size, drawn before it, still has a record of the plane: the replaced depth's plane is the newer one.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void AStencilViewAfterTheDepthWrittenLastIsReplaced_ReadsThatDepthsPlane(bool split, bool nativeProxy)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var smallAddress = address + 0xb000;
+        var plane = address + 0xd000;
+        var large = PlaneDepth(address + 0xa000, plane, new Extent3D(8, 1, 1));
+        var small = PlaneDepth(smallAddress, plane);
+        // A reader of the plane that comes first gives its record an R8 image of its own.
+        if (nativeProxy) _ = ReadPlane(harness, plane);
+        var largeId = harness.Acquire(ref large);
+        ClearStencilPlane(harness, largeId, 0x11);
+        var smallId = harness.Acquire(ref small);
+        ClearStencilPlane(harness, smallId, 0x22);
+
+        if (split)
+        {
+            var plain = AsDepthTarget(LinearRequest(smallAddress, 16, Format.D32Sfloat,
+                GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32Sfloat);
+            harness.Acquire(ref plain, exactFormat: true);
+        }
+        else
+        {
+            var storage = AsStorage(LinearRequest(smallAddress, 16, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+                GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1));
+            harness.Acquire(ref storage);
+        }
+
+        Assert.False(harness.Images.Contains(smallId));
+        ImageRequest View() => LinearRequest(plane, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+        var serial = View();
+        var found = harness.Images.FindImage(ref serial, false);
+        Assert.False(harness.Image(found).DepthOwner.IsValid);
+        var slice = View();
+        Assert.True(harness.Images.TryFindImageForSlice(ref slice, false, out var foundForSlice));
+        Assert.Equal(found, foundForSlice);
+        Assert.Equal(Filled(0x22), ReadPlane(harness, plane));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void StencilRelease_FindStencilOwnerFollowsTheProxy()
     {

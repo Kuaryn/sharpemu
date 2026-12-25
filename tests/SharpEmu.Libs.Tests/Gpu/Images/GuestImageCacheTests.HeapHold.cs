@@ -11,6 +11,40 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 
 public sealed partial class GuestImageCacheTests
 {
+    // With a driver budget, only that budget counts as pressure: a title that switches a surface between depth and color
+    // every frame would otherwise allocate its memory anew each time.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RetiredHeapImageKeepsItsDeviceMemoryWhileTheBudgetHasRoom(bool nearBudget)
+    {
+        if (!GatePrerequisites.Ready(_vulkan) || !ImageBackingPool.Enabled) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(65536, ReadWrite);
+        var request = GrowthRequest(address, 1, GuestTileMode.Linear);
+        var id = harness.Acquire(ref request);
+        var held = harness.Image(id);
+        held.HeapChanged = static _ => { };
+        harness.Finish();
+        var live = _vulkan.DeviceInfo.LiveAllocations;
+        void Set(string field, bool value) => typeof(GuestImageCache).GetField(field,
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(harness.Images, value);
+        harness.Worker.Run(() =>
+        {
+            harness.Images.SetCollectionThresholds(1, 1, 1, 200);
+            Set("_hasBudget", true);
+            Set("_nearBudget", nearBudget);
+            harness.Images.DeleteImageForTest(id);
+        });
+        held.HeapChanged = null;
+        var erase = Assert.IsType<Action>(held.DeferredErase);
+        held.DeferredErase = null;
+        harness.Worker.Run(erase);
+        harness.Finish();
+        Assert.Equal(nearBudget ? live - 1 : live, _vulkan.DeviceInfo.LiveAllocations);
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void RetiredHeapImageReleasesItsDeviceMemoryUnderPressure()
     {

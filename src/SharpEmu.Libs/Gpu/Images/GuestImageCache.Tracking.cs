@@ -140,8 +140,10 @@ public sealed partial class GuestImageCache
         }
 
         // A replaced heap view can outlive its registration for many submissions. Under pressure return its
-        // allocation to the driver once the last descriptor and GPU use have retired.
-        discardBacking |= image.HeapChanged != null && (_nearBudget || _totalUsedMemory >= _memoryPressureBytes);
+        // allocation to the driver once the last descriptor and GPU use have retired. The driver's budget says when
+        // that is; the fixed limit only stands in for it. Otherwise a surface the title switches between depth and
+        // color every frame would allocate its memory anew each time.
+        discardBacking |= image.HeapChanged != null && (_hasBudget ? _nearBudget : _totalUsedMemory >= _memoryPressureBytes);
         RemoveFromIndex(imageIdentifier);
         if (discardBacking)
             image.DiscardBackingOnRetirement();
@@ -277,6 +279,11 @@ public sealed partial class GuestImageCache
         image.TouchResidency();
         if (image.Registered)
         {
+            if (image.MovedOutIdle && _systemMemoryImages.Add(image.RegistrationSlot))
+            {
+                _nextMigrationTick = 0;
+            }
+
             // The first use in a frame keeps the frame of the use before it: an image used in each of the two frames before
             // the current one is a recurring alias (UsedThisFrameForOverlap).
             var lastUse = _recencyQueue.GetLastUseTick(image.RecencyEntryIndex);
@@ -460,6 +467,8 @@ public sealed partial class GuestImageCache
 
     private const ulong CpuReadbackFrames = 1;
     private const ulong SmallLinearReadbackBytes = 256;
+    // Longer than the pause of a bank in a ring of per-frame banks, which writes on.
+    private const ulong ReadbackRestartFrames = 3;
 
     private void ScheduleReadbackAfterCpuWrite(ResourceSlotIdentifier imageIdentifier, CachedImage image, bool cpuWritten)
     {
@@ -468,10 +477,14 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        if (cpuWritten || !image.HasReadbackWindow)
+        // An image the GPU takes up again after a pause starts over like a new one: the guest must not read the bytes
+        // from before the pause.
+        if (cpuWritten || !image.HasReadbackWindow || _collectionTick - image.LastLinearWriteFrame > ReadbackRestartFrames)
         {
             image.ReadbackUntilFrame = _collectionTick + CpuReadbackFrames;
         }
+
+        image.LastLinearWriteFrame = _collectionTick;
 
         if (image.Description.Data.Size <= SmallLinearReadbackBytes || _collectionTick <= image.ReadbackUntilFrame)
         {

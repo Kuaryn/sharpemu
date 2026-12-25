@@ -69,10 +69,11 @@ internal sealed class RayExpressionEvaluator
         uint Arithmetic(float value) => Bits(Flush(value));
         uint Phi()
         {
+            // A side that branches again reaches the phi from its last block, so one predecessor can be no branch target.
             var (condition, whenTrue, whenFalse) = _branches.Single(branch => args.Length == 4 &&
-                new[] { branch.WhenTrue, branch.WhenFalse }.Order().SequenceEqual(new[] { args[1], args[3] }.Order()));
-            var taken = Evaluate(condition, cache) != 0 ? whenTrue : whenFalse;
-            return Evaluate(taken == args[1] ? args[0] : args[2], cache);
+                (args[1] == branch.WhenTrue || args[1] == branch.WhenFalse || args[3] == branch.WhenTrue || args[3] == branch.WhenFalse));
+            var (taken, other) = Evaluate(condition, cache) != 0 ? (whenTrue, whenFalse) : (whenFalse, whenTrue);
+            return Evaluate(taken == args[1] || other == args[3] ? args[0] : args[2], cache);
         }
         uint Call()
         {
@@ -139,6 +140,8 @@ internal sealed class RayExpressionEvaluator
                 42 => (uint)Math.Max((int)U(2), (int)U(3)),
                 50 => Arithmetic(MathF.FusedMultiplyAdd(F(2), F(3), F(4))),
                 45 => (uint)Math.Clamp((int)U(2), (int)U(3), (int)U(4)),
+                79 => Bits(float.MinNumber(F(2), F(3))),
+                80 => Bits(float.MaxNumber(F(2), F(3))),
                 75 => (uint)(31 - System.Numerics.BitOperations.LeadingZeroCount(U(2))),
                 _ => throw new InvalidOperationException($"Unsupported GLSL instruction {args[1]}."),
             },

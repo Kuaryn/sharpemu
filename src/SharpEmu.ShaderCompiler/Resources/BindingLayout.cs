@@ -461,9 +461,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public bool UsesShaderBase => ShaderBaseDword != NoShaderBase;
 
     // The push data start this layout takes after cursor: a permutation serves a stage whose cursor gives its own start.
-    // Tessellation runtime data never takes push data.
+    // Tessellation runtime data and heap views never take push data.
     public uint PushStartFor(uint cursor) =>
-        UsesTessellationData ? PushData.NoStart
+        UsesTessellationData || HeapViewCount != 0 ? PushData.NoStart
         : PushDataAtTop ? PushData.TopFor(cursor, ShaderDataDwordCount)
         : PushData.StartFor(cursor, ShaderDataDwordCount);
 
@@ -734,7 +734,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
             (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount +
             (usesObjectId ? 1u : 0u);
-        var pushStart = usesTessellationData ? PushData.NoStart
+        // Heap views stay out of push data: a render worker's join writes their runs after the commands are recorded.
+        var pushStart = usesTessellationData || info.HeapViewCount != 0 ? PushData.NoStart
             : pushDataAtTop ? PushData.TopFor(pushDataStartDword, shaderDataDwords)
             : PushData.StartFor(pushDataStartDword, shaderDataDwords);
         var descriptors = new List<DescriptorBinding>();

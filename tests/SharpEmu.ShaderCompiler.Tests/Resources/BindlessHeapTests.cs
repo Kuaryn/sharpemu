@@ -994,7 +994,9 @@ public sealed class BindlessHeapTests
             var (_, operands) = _definitions[division];
             var stride = _definitions[operands[1]];
             Assert.Equal(SpirvOp.ShiftRightLogical, stride.Opcode);
-            var bound = Assert.Single(Reachable(index).Where(id => _definitions[id].Opcode == SpirvOp.ULessThan).Distinct());
+            // The reads of the view's own dwords from shader data have bounds checks too.
+            var bound = Assert.Single(Reachable(index).Where(id => _definitions[id].Opcode == SpirvOp.ULessThan &&
+                _definitions.TryGetValue(_definitions[id].Operands[1], out var limit) && limit.Opcode == SpirvOp.BitwiseAnd).Distinct());
             var records = _definitions[_definitions[bound].Operands[1]];
             Assert.Equal(SpirvOp.BitwiseAnd, records.Opcode);
             return (operands[0], stride.Operands[0], records.Operands[0]);

@@ -82,9 +82,6 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     // (ShaderCompileRequest.SupportsFmaFloat16).
     public bool SupportsFmaFloat16 { get; private init; }
 
-    // As on the presenter's device: shaderRoundingModeRTEFloat32 (ShaderCompileRequest.ShaderRoundingModeRteFloat32Supported).
-    public bool ShaderRoundingModeRteFloat32 { get; private init; }
-
     public bool SupportsGraphicsPipelineLibrary { get; private init; }
 
     private static readonly string[] RenderingExtensionNames =
@@ -707,7 +704,6 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             SupportsNullDescriptor = nullDescriptor,
             NativeFloat16Conversions = nativeFloat16,
             SupportsFmaFloat16 = fmaFloat16,
-            ShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32,
             SamplerFilterMinmax = samplerFilterMinmax,
         };
         if (sparseTable)

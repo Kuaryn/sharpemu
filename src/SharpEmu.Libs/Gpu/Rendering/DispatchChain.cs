@@ -106,8 +106,8 @@ internal sealed class DispatchChain
                 return NoSegmentEnd(ChainDecision.Skipped, orderAcrossGuestSync);
             }
 
-            // A program without a hash is never "the same program".
-            if (SameProgramWrites && _oneProgram && _recordProgram != 0 && _recordProgram == _program)
+            // A program without a hash is never "the same program". Behind a guest wait the order of the writes counts.
+            if (SameProgramWrites && !_guestSynced && _oneProgram && _recordProgram != 0 && _recordProgram == _program)
             {
                 return NoSegmentEnd(ChainDecision.SameProgramWrites, orderAcrossGuestSync);
             }
@@ -261,15 +261,18 @@ internal sealed class DispatchChain
 
         _recordProgram = program.Hash;
         var resources = stage.Resources;
-        // Runtime callees and heap accesses can touch resources outside the snapshot below.
+        // Runtime callees can touch resources outside the snapshot below.
         // Keep their barriers until the chain can account for that complete access set.
-        if (program.CallRecordCallees.Count != 0 || program.Bindings is { UsesBindlessHeap: true } ||
-            stage.CallRecordRanges is { Length: > 0 })
+        if (program.CallRecordCallees.Count != 0 || stage.CallRecordRanges is { Length: > 0 })
         {
             _recordConservative = true;
             _recordUnknownAccesses = true;
             return;
         }
+
+        // The heap holds sampled images and samplers only (BindlessHeap.ImageClasses): which images the program reads is
+        // unknown, but it writes none of them, and its buffers are in the snapshot below.
+        _recordReadsImages = program.Bindings is { UsesBindlessHeap: true };
 
         // Consecutive dispatches of programs whose LDS is in device memory use the same slots (LocalDataShareSpill).
         if (program.Bindings?.Find(DescriptorBindingKind.GlobalDataShare) is not null ||

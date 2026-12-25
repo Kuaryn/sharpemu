@@ -191,6 +191,7 @@ internal sealed class ProgramSourceEntry
     public bool StoresUniformValues { get; init; }
     public EmbeddedVertexFetchPlan? EmbeddedFetch { get; init; }
     public ShaderVertexInput[] VertexInputs { get; init; } = [];
+
     private ProgramPermutation[] _permutations = [];
 
     public IReadOnlyList<ProgramPermutation> Permutations => Volatile.Read(ref _permutations);
@@ -759,6 +760,11 @@ internal sealed partial class ShaderProgramCache
     private ShaderProgram GetOrCompileCore(ShaderSource source, StageCompileOptions options, ref uint pushDataCursor, out ShaderStageResources stage,
         bool deferLinking, ProgramSourceEntry? runtimeFallback = null, CallDispatchPreparation? preparation = null)
     {
+        if (!_prefetchStarted)
+        {
+            StartPrefetch();
+        }
+
         var key = preparation?.Key;
         var entry = preparation?.Entry;
         if (preparation is null)
@@ -769,44 +775,84 @@ internal sealed partial class ShaderProgramCache
             }
         }
 
+        PrefetchedProgram? prepared = null;
         var sourceWasCached = entry is not null;
         if (RenderTrace.Enabled && RenderTrace.Pipeline())
         {
             RenderTrace.Write($"ProgramCache lookup stage={source.Label} hash=0x{source.Hash:X16} cached={entry is not null} permutations={entry?.Permutations.Count ?? 0}");
         }
 
-        if (entry is null)
+        while (entry is null)
         {
-            // The stream waits while its program is planned: the guest clock stands still, and the draw waits as it waits
-            // for a pipeline compile.
-            using var clockHold = _speculative ? default : GuestClockHold.Scope.Begin();
-            using var stall = _speculative ? default : HostCompileStall.Shared.Begin();
+            Task? planning = null;
             lock (_gate)
             {
                 entry = FindEntry(source, options, out key);
                 sourceWasCached = entry is not null;
                 if (entry is null)
                 {
-                    try
+                    key = BuildProgramKey(source);
+                    if (_speculative && (_prefetchInFlight.ContainsKey(key) || _prefetchedPrograms.ContainsKey(key)))
                     {
-                        entry = CreateEntry(source, options);
-                    }
-                    catch (ShaderProgramRejectedException exception)
-                    {
-                        _rejectedPrograms.TryAdd(KeyFor(source, options), exception.Message);
-                        throw;
+                        throw new GpuCommands.SerialResolveRequiredException("speculative lookup of a prefetched program");
                     }
 
-                    BuildStaticState(source.Stage, options);
-                    key = BuildProgramKey(source);
-                    _programs.TryAdd(key, entry);
-                    ShaderCacheCounters.CountProgram();
+                    if (!_prefetchStopped && _prefetchInFlight.TryGetValue(key, out var pending))
+                    {
+                        planning = pending.Task;
+                    }
+                    else
+                    {
+                        prepared = TakePrefetchedProgram(key, source);
+                        if (prepared is null)
+                        {
+                            // Only live planning holds the guest clock. A validated plan can be installed immediately.
+                            using var clockHold = _speculative ? default : GuestClockHold.Scope.Begin();
+                            using var stall = _speculative ? default : HostCompileStall.Shared.Begin();
+                            try
+                            {
+                                entry = CreateEntry(source, options);
+                            }
+                            catch (ShaderProgramRejectedException exception)
+                            {
+                                _rejectedPrograms.TryAdd(key, exception.Message);
+                                throw;
+                            }
+                        }
+                        else
+                        {
+                            entry = prepared.Entry;
+                            sourceWasCached = true;
+                        }
+
+                        _programs.TryAdd(key, entry);
+                        ShaderCacheCounters.CountProgram();
+                    }
                 }
+            }
+
+            if (planning is not null)
+            {
+                WaitForPrefetch(planning);
+            }
+            else if (!sourceWasCached)
+            {
+                NoteCreatedProgram(source);
             }
         }
 
-        return CompleteProgram(entry, sourceWasCached, key, source, options, ref pushDataCursor, out stage, deferLinking,
-            false, out _, runtimeFallback, preparation);
+        try
+        {
+            return CompleteProgram(entry, sourceWasCached, key, source, options, ref pushDataCursor, out stage, deferLinking,
+                false, out _, runtimeFallback, preparation, prefetched: prepared?.Translation);
+        }
+        finally
+        {
+            if (prepared is not null)
+            {
+                ReleasePrefetchSlot();
+            }
+        }
     }
 
     // The entry of this source and static state, or null; a key whose plan was rejected throws its rejection again.
@@ -832,7 +878,7 @@ internal sealed partial class ShaderProgramCache
 
     private ShaderProgram CompleteProgram(ProgramSourceEntry entry, bool sourceWasCached, ProgramKey? key, ShaderSource source, StageCompileOptions options,
         ref uint pushDataCursor, out ShaderStageResources stage, bool deferLinking, bool canRefuse, out bool refused, ProgramSourceEntry? runtimeFallback = null,
-        CallDispatchPreparation? preparation = null, bool replanRetry = false)
+        CallDispatchPreparation? preparation = null, bool replanRetry = false, PrefetchedTranslation? prefetched = null)
     {
         refused = false;
         var sourceEntry = entry;
@@ -1200,7 +1246,7 @@ internal sealed partial class ShaderProgramCache
                 // Layout, translation and module of a new permutation: the guest clock stands still while the stream waits.
                 using var clockHold = GuestClockHold.Scope.Begin();
                 permutation = MakePermutation(source, options, entry, materializedPlan, specialization, pushDataCursor, key, sourceWasCached,
-                    snapshot, deferTranslation: hasShaderCalls && deferLinking);
+                    snapshot, deferTranslation: hasShaderCalls && deferLinking, prefetched);
             }
             catch (ShaderProgramPendingException) when (entry.RuntimeCallRecords)
             {
@@ -1261,7 +1307,7 @@ internal sealed partial class ShaderProgramCache
     // program with shader calls leaves the program pending until its worker is done.
     private ProgramPermutation? MakePermutation(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
         ShaderResourcePlan materializedPlan, ResourceSpecialization specialization, uint pushDataCursor, ProgramKey? key, bool sourceWasCached,
-        ResourceSnapshot snapshot, bool deferTranslation)
+        ResourceSnapshot snapshot, bool deferTranslation, PrefetchedTranslation? prefetched)
     {
         lock (_gate)
         {
@@ -1286,7 +1332,8 @@ internal sealed partial class ShaderProgramCache
             {
                 // The draw waits while its permutation is translated, as it waits for a pipeline compile.
                 using var stall = HostCompileStall.Shared.Begin();
-                permutation = CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+                permutation = CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot,
+                    TakePrefetchedTranslation(prefetched, materializedPlan, specialization, pushDataCursor));
             }
 
             entry.AddPermutation(permutation);
@@ -1780,11 +1827,17 @@ internal sealed partial class ShaderProgramCache
                 break;
             case ShaderStage.Pixel:
                 StageStaticKey.Build(options.PixelInfo ?? throw new ArgumentException("The pixel lookup has no pixel input info."), state);
+                state.Add(options.PixelInputEnable);
+                state.Add(options.PixelInputAddress);
+                state.Add((uint)options.PixelOutputs.Count);
                 foreach (var output in options.PixelOutputs)
                 {
                     state.Add(output.GuestSlot);
                     state.Add(output.HostLocation);
                     state.Add(output.ExportTarget);
+                    state.Add((uint)output.Kind);
+                    state.Add(output.ComponentMapping.Packed);
+                    state.Add((uint)output.ExportFormat);
                     state.Add(output.Index);
                     state.Add(output.DualSourceAlpha ? 1u : 0u);
                     state.Add((uint)output.ObjectId);
@@ -1925,10 +1978,10 @@ internal sealed partial class ShaderProgramCache
             ? prewarm.Prepared.Take(KeyFor(source, options), source.UserDataBase, preferHeapRecords)
             : null;
 
-    private ProgramSourceEntry CreateEntry(ShaderSource source, StageCompileOptions options)
+    private ProgramSourceEntry CreateEntry(ShaderSource source, StageCompileOptions options, Gen5ShaderProgram? decoded = null)
     {
         using var planningScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPlanning);
-        var program = Decode(source);
+        var program = decoded ?? Decode(source);
         if (options.TessellationHull is not null && source.Registered.Frontend is null)
         {
             program = program.FusedContinuationPc is null
@@ -2181,7 +2234,6 @@ internal sealed partial class ShaderProgramCache
         var fmaFloat16 = _host.SupportsFmaFloat16;
         var subgroupVotesAsBallots = _host.SubgroupVotesAsBallots;
         var nonUniformImages = _host.NonUniformSampledImageIndexingEnabled;
-        var roundingModeRte = _host.ShaderRoundingModeRteFloat32Supported;
         var subgroup32 = _host.ComputeRunsOn32LaneSubgroups(current);
         var usesBufferLengths = source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false;
         var tessellationHull = options.TessellationHull;
@@ -2197,7 +2249,7 @@ internal sealed partial class ShaderProgramCache
                 signedZeroInfNanPreserve, wave64Native, subgroup32, imageInt64Atomics, bufferInt64Atomics: bufferInt64Atomics,
                 robustBufferAccess2: robustBufferAccess2, nativeFloat16Conversions: nativeFloat16, tessellationHull: tessellationHull,
                 maxComputeSharedMemoryBytes: _host.MaxComputeSharedMemoryBytes, subgroupVotesAsBallots: subgroupVotesAsBallots,
-                nonUniformSampledImageIndexing: nonUniformImages, roundingModeRteFloat32: roundingModeRte, fmaFloat16: fmaFloat16);
+                nonUniformSampledImageIndexing: nonUniformImages, fmaFloat16: fmaFloat16);
             var translated = TranslationDiskCache.TryTranslate(compiler, request,
                 TranslationDiskCache.Key(key, userDataBase, specialization, pushDataCursor, request), out var compiled, out var error);
             return new DeferredTranslation(resources, layout, request, translated, compiled, error);
@@ -2225,6 +2277,26 @@ internal sealed partial class ShaderProgramCache
 
         return false;
     }
+
+    // The binding layout of a new permutation (CompilePermutation); the program prefetch allocates its layouts here too.
+    private BindingLayout AllocatePermutationLayout(ShaderSource source, StageCompileOptions options, Gen5ShaderProgram program,
+        ShaderResourcePlan plan, SpecializedResourceInfo resources, uint pushDataCursor) =>
+        AllocateLayout(program, plan, resources, source.UserDataBase, (uint)source.UserData.Length, pushDataCursor,
+            source.Stage == ShaderStage.Compute && options.ComputeInfo!.DispatchThreadDimensions,
+            usesMeshDrawParameters: source.Stage == ShaderStage.Mesh, pushDataAtTop: PushDataAtTop(source.Stage),
+            tableBlocks: source.Stage == ShaderStage.Compute ? UsesComputeTableBlock(plan, _host.TableBlocks) : UsesTableBlocks(_host, source.Stage),
+            usesBufferLengths: source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false,
+            usesTessellationData: options.Tessellation is not null || options.TessellationHull is not null,
+            usesObjectId: source.Stage == ShaderStage.Pixel && options.PixelOutputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
+            usesLocalDataShareSpill: source.Stage == ShaderStage.Compute &&
+                SpillsLocalDataShare(options.ComputeInfo!, options.TessellationHull, _host.MaxComputeSharedMemoryBytes,
+                    _host.ComputeWave64SubgroupNative, _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!)));
+
+    // The translation of a new permutation's request through the translation cache (CompilePermutation, program prefetch).
+    private bool TranslatePermutation(ShaderSource source, ProgramKey key, ResourceSpecialization specialization, BindingLayout layout,
+        ShaderCompileRequest request, string? preparedKey, out IGuestCompiledShader? compiled, out string error) =>
+        TranslationDiskCache.TryTranslate(_compiler, request,
+            preparedKey ?? TranslationDiskCache.Key(key, source.UserDataBase, specialization, layout.AllocationCursor, request), out compiled, out error);
 
     private static bool UsesTableBlocks(IShaderPipelineHost host, ShaderStage stage) =>
         host.TableBlocks && stage is not (ShaderStage.Compute or ShaderStage.Mesh);
@@ -2254,16 +2326,7 @@ internal sealed partial class ShaderProgramCache
             {
                 using var layoutScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramLayoutRequest);
                 resources = ResourceMaterializer.ApplyTo(plan, specialization);
-                layout = AllocateLayout(program, plan, resources, source.UserDataBase, (uint)source.UserData.Length, pushDataCursor,
-                    source.Stage == ShaderStage.Compute && options.ComputeInfo!.DispatchThreadDimensions,
-                    usesMeshDrawParameters: source.Stage == ShaderStage.Mesh, pushDataAtTop: PushDataAtTop(source.Stage),
-                    tableBlocks: source.Stage == ShaderStage.Compute ? UsesComputeTableBlock(plan, _host.TableBlocks) : UsesTableBlocks(_host, source.Stage),
-                    usesBufferLengths: source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false,
-                    usesTessellationData: options.Tessellation is not null || options.TessellationHull is not null,
-                    usesObjectId: source.Stage == ShaderStage.Pixel && options.PixelOutputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
-                    usesLocalDataShareSpill: source.Stage == ShaderStage.Compute &&
-                        SpillsLocalDataShare(options.ComputeInfo!, options.TessellationHull, _host.MaxComputeSharedMemoryBytes,
-                            _host.ComputeWave64SubgroupNative, _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!)));
+                layout = AllocatePermutationLayout(source, options, program, plan, resources, pushDataCursor);
             }
             catch (ResourcePlanException exception)
             {
@@ -2341,9 +2404,7 @@ internal sealed partial class ShaderProgramCache
                 var translationKey = entry.Prepared is { } prepared && ReferenceEquals(prepared.Plan, plan)
                     ? prepared.TakeTranslationKey(specialization, layout.AllocationCursor, options.ComputeSystemRegisters)
                     : null;
-                translated = TranslationDiskCache.TryTranslate(_compiler, request,
-                    translationKey ?? TranslationDiskCache.Key(key, source.UserDataBase, specialization, layout.AllocationCursor, request),
-                    out compiled, out error);
+                translated = TranslatePermutation(source, key, specialization, layout, request, translationKey, out compiled, out error);
             }
         }
 
@@ -2558,7 +2619,6 @@ internal sealed partial class ShaderProgramCache
             SupportsShaderDeviceClock = host.ShaderDeviceClockEnabled,
             SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             ShaderSignedZeroInfNanPreserveFloat32Supported = host.ShaderSignedZeroInfNanPreserveFloat32Supported,
-            ShaderRoundingModeRteFloat32Supported = host.ShaderRoundingModeRteFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
             SupportsFmaFloat16 = host.SupportsFmaFloat16,
@@ -2675,7 +2735,6 @@ internal sealed partial class ShaderProgramCache
             SupportsShaderDeviceClock = host.ShaderDeviceClockEnabled,
             SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             ShaderSignedZeroInfNanPreserveFloat32Supported = host.ShaderSignedZeroInfNanPreserveFloat32Supported,
-            ShaderRoundingModeRteFloat32Supported = host.ShaderRoundingModeRteFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
             SupportsFmaFloat16 = host.SupportsFmaFloat16,
@@ -2731,7 +2790,7 @@ internal sealed partial class ShaderProgramCache
                     _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!), imageInt64Atomics, shaderDeviceClock,
                     bufferInt64Atomics, _host.RobustBufferAccess2Enabled, _host.NativeFloat16Conversions, options.TessellationHull,
                     _host.MaxComputeSharedMemoryBytes, _host.SubgroupVotesAsBallots, _host.NonUniformSampledImageIndexingEnabled,
-                    _host.ShaderRoundingModeRteFloat32Supported, _host.SupportsFmaFloat16);
+                    _host.SupportsFmaFloat16);
         }
     }
 
@@ -2773,7 +2832,7 @@ internal sealed partial class ShaderProgramCache
         bool imageInt64Atomics = false, bool shaderDeviceClock = false, bool bufferInt64Atomics = false,
         bool robustBufferAccess2 = false, bool nativeFloat16Conversions = false, Gen5TessellationHullInfo? tessellationHull = null,
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
-        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false, bool fmaFloat16 = false) =>
+        bool nonUniformSampledImageIndexing = false, bool fmaFloat16 = false) =>
         new(plan, resources, layout)
         {
             WaveSize = info.WaveSize,
@@ -2792,7 +2851,6 @@ internal sealed partial class ShaderProgramCache
             SupportsShaderDeviceClock = shaderDeviceClock,
             SupportsNonUniformSampledImageIndexing = nonUniformSampledImageIndexing,
             ShaderSignedZeroInfNanPreserveFloat32Supported = signedZeroInfNanPreserve,
-            ShaderRoundingModeRteFloat32Supported = roundingModeRteFloat32,
             RobustBufferAccess2 = robustBufferAccess2,
             NativeFloat16Conversions = nativeFloat16Conversions,
             SupportsFmaFloat16 = fmaFloat16,
@@ -2811,7 +2869,7 @@ internal sealed partial class ShaderProgramCache
         StableImageDescriptorLimits stableImageLimits = default, bool bufferInt64Atomics = false, bool robustBufferAccess2 = false,
         bool nativeFloat16Conversions = false, bool tableBlocks = false, Func<ulong, IShaderFrontend?>? frontendOf = null,
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
-        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false, bool fmaFloat16 = false,
+        bool nonUniformSampledImageIndexing = false, bool fmaFloat16 = false,
         PreparedComputePrograms? prepared = null)
     {
         compiled = null;
@@ -2874,8 +2932,7 @@ internal sealed partial class ShaderProgramCache
                 sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, hostWave64Supported, hostComputeSubgroup32,
                 imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions,
                 maxComputeSharedMemoryBytes: maxComputeSharedMemoryBytes, subgroupVotesAsBallots: subgroupVotesAsBallots,
-                nonUniformSampledImageIndexing: nonUniformSampledImageIndexing, roundingModeRteFloat32: roundingModeRteFloat32,
-                fmaFloat16: fmaFloat16);
+                nonUniformSampledImageIndexing: nonUniformSampledImageIndexing, fmaFloat16: fmaFloat16);
             // A linked record compiles without the translation cache. Its session looks the program up under the caller's
             // key, which carries the caller's device record count option; the record keeps only whether the linked plan has
             // counts (it never does), so a store under the key rebuilt below would never be read.

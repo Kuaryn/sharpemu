@@ -217,5 +217,20 @@ internal static unsafe partial class VulkanVideoPresenter
                 reader.End();
             }
         }
+
+        public bool TryEvaluateDirect(DirectVertexInput input, ReadOnlySpan<uint> userData, uint* output)
+        {
+            var reader = _directMemory ??= new DirectMemoryReader(this);
+            if (!reader.Begin()) return false;
+            try
+            {
+                var memory = new DirectMemory(reader);
+                return input.TryEvaluate(ref memory, userData, output);
+            }
+            finally
+            {
+                reader.End();
+            }
+        }
     }
 }

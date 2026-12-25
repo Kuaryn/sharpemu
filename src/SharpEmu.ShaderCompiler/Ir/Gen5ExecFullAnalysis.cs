@@ -183,7 +183,7 @@ public static class Gen5ExecFullAnalysis
         return new State(true, nextExecFull, nextCopies);
     }
 
-    internal static bool IsWide(string opcode) =>
+    public static bool IsWide(string opcode) =>
         opcode.StartsWith('S') &&
         (opcode.EndsWith("B64", StringComparison.Ordinal) ||
          opcode.EndsWith("U64", StringComparison.Ordinal) ||
@@ -191,7 +191,7 @@ public static class Gen5ExecFullAnalysis
 
     // The SGPRs 0..127 an instruction writes, EXEC included, listed or implicit. Relative moves (S_MOVREL*) write
     // registers chosen at run time, which this does not cover.
-    internal static UInt128 WrittenScalars(Gen5ShaderInstruction instruction, bool wide, out uint? scalarDestination)
+    public static UInt128 WrittenScalars(Gen5ShaderInstruction instruction, bool wide, out uint? scalarDestination)
     {
         var opcode = instruction.Opcode;
         UInt128 written = 0;

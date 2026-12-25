@@ -89,12 +89,12 @@ public sealed class CommandLockTests(HeadlessVulkanFixture fixture) : IClassFixt
         var type = typeof(VulkanVideoPresenter).GetNestedType("CommandThread", BindingFlags.NonPublic)!;
         var thread = Activator.CreateInstance(type, [presenter, null, null, (Action<AgcExports.DeferredWork>)(_ => { }), null])!;
         var sink = (AgcExports.IDeferredWorkSink)thread;
-        var context = type.GetMethod("PostSubmissionContext")!.CreateDelegate<Action<Action, string>>(thread);
+        var context = type.GetMethod("PostSubmissionContext")!.CreateDelegate<Action<Action, bool, string>>(thread);
         await Task.Run(() => PresenterUnderTest.AsCommandProducer(thread, () =>
         {
             Assert.Equal(1L, sink.NextSequence);
-            context(static () => { }, "test");
-            context(static () => { }, "test");
+            context(static () => { }, false, "test");
+            context(static () => { }, false, "test");
             var read = sink.NextSequence;
             Assert.Equal(2L, read);
             Assert.Equal(read, sink.EnqueueDeferred(new NumberedDraw(1), true));

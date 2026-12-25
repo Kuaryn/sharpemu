@@ -345,6 +345,100 @@ public sealed class Gen5StructuredLoopTests
         ValidateWhenAvailable(spirv);
     }
 
+    // s0 = 4; s1 = 0; for (;;) { s0--; if (s0 == s3) goto far; if (s0 == 2) break; s1 += 1; } s1 += 16; far: s1 += 64;
+    // a search with one exit for the hit and one past the code that uses it, taken by a conditional branch or by an
+    // s_branch inside an if.
+    [Theory]
+    [InlineData(3u, false, 64ul)]
+    [InlineData(2u, false, 65ul)]
+    [InlineData(1u, false, 81ul)]
+    [InlineData(3u, true, 64ul)]
+    [InlineData(2u, true, 65ul)]
+    [InlineData(1u, true, 81ul)]
+    public void ABranchPastTheLoopExitIsABreakAndASkip(uint missed, bool unconditional, ulong expected)
+    {
+        uint[] exits = unconditional
+            ? [0xBF840001, /* s_cbranch_scc0 stay */ 0xBF820005 /* s_branch far */]
+            : [0xBF850005 /* s_cbranch_scc1 far */];
+        var spirv = Compile([
+            MoveFour,
+            0xBE830380 | missed, // s_mov_b32 s3, missed
+            0xBE810380,          // s_mov_b32 s1, 0
+            SubtractOne,         // loop:
+            0xBF060300,          // s_cmp_eq_u32 s0, s3
+            .. exits,
+            CompareTwo,          // stay:
+            0xBF850002,          // s_cbranch_scc1 exit
+            0x80018101,          // s_add_u32 s1, s1, 1
+            unconditional ? 0xBF82FFF8 : 0xBF82FFF9, // s_branch loop
+            0x80019001,          // exit: s_add_u32 s1, s1, 16
+            0x8001C001,          // far: s_add_u32 s1, s1, 64
+            EndProgram]);
+
+        // Both exits are an OpBranch to the merge block; the guarded blocks of a declined program have none.
+        Assert.Contains("skipPending", System.Text.Encoding.ASCII.GetString(spirv), StringComparison.Ordinal);
+        Assert.Equal(2, Assert.Single(LoopBranches(spirv)).Breaks);
+        var executor = new Resources.SpirvExecutor(spirv);
+        executor.Run(_ => 0, (_, _) => { });
+        Assert.Equal(expected, executor.ReadVariable("s1", string.Empty));
+        ValidateWhenAvailable(spirv);
+    }
+
+    // s1 = 1; if (s0 == 0) { s1 += 2; end; } s1 += 16; where the program ends inside the if.
+    [Theory]
+    [InlineData(0u, 3ul)]
+    [InlineData(1u, 17ul)]
+    public void AnEndBeforeTheLastBlockSkipsTheRest(uint first, ulong expected)
+    {
+        var spirv = Compile(
+            0xBE800380 | first, // s_mov_b32 s0, first
+            0xBE810381,         // s_mov_b32 s1, 1
+            CompareZero,
+            0xBF840002,         // s_cbranch_scc0 rest
+            0x80018201,         // s_add_u32 s1, s1, 2
+            EndProgram,
+            0x80019001,         // rest: s_add_u32 s1, s1, 16
+            EndProgram);
+
+        AssertStructuredResult(spirv, expected);
+    }
+
+    // s0 = 4; s1 = 0; for (;;) { s0--; if (s0 == s3) end; if (s0 == 2) break; s1 += 1; } s1 += 16; where the program
+    // ends inside the loop.
+    [Theory]
+    [InlineData(3u, 0ul)]
+    [InlineData(2u, 1ul)]
+    [InlineData(1u, 17ul)]
+    public void AnEndInsideALoopLeavesTheLoopAndSkipsTheRest(uint last, ulong expected)
+    {
+        var spirv = Compile(
+            MoveFour,
+            0xBE830380 | last, // s_mov_b32 s3, last
+            0xBE810380,        // s_mov_b32 s1, 0
+            SubtractOne,       // loop:
+            0xBF060300,        // s_cmp_eq_u32 s0, s3
+            0xBF840001,        // s_cbranch_scc0 stay
+            EndProgram,
+            CompareTwo,        // stay:
+            0xBF850002,        // s_cbranch_scc1 exit
+            0x80018101,        // s_add_u32 s1, s1, 1
+            0xBF82FFF8,        // s_branch loop
+            0x80019001,        // exit: s_add_u32 s1, s1, 16
+            EndProgram);
+
+        Assert.Equal(2, Assert.Single(LoopBranches(spirv)).Breaks);
+        AssertStructuredResult(spirv, expected);
+    }
+
+    private static void AssertStructuredResult(byte[] spirv, ulong s1)
+    {
+        Assert.Contains("skipPending", System.Text.Encoding.ASCII.GetString(spirv), StringComparison.Ordinal);
+        var executor = new Resources.SpirvExecutor(spirv);
+        executor.Run(_ => 0, (_, _) => { });
+        Assert.Equal(s1, executor.ReadVariable("s1", string.Empty));
+        ValidateWhenAvailable(spirv);
+    }
+
     private static byte[] Compile(params uint[] words)
     {
         var context = new CpuContext(new InstructionMemory(words), Generation.Gen5);

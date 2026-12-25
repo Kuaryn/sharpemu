@@ -123,9 +123,6 @@ internal interface IShaderPipelineHost
     bool ShaderDeviceClockEnabled => false;
     bool ShaderSignedZeroInfNanPreserveFloat32Supported => false;
 
-    // The device's shaderRoundingModeRTEFloat32 (ShaderCompileRequest.ShaderRoundingModeRteFloat32Supported).
-    bool ShaderRoundingModeRteFloat32Supported => false;
-
     // The device was created with robustBufferAccess2: a storage buffer access past its descriptor's range reads zero and
     // writes nothing.
     bool RobustBufferAccess2Enabled => false;

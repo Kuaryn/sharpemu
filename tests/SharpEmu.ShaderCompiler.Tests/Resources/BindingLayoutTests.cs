@@ -368,6 +368,20 @@ public sealed class BindingLayoutTests
         Assert.Equal(6u, cursor);
     }
 
+    // The join of a worker's segment writes the runs of heap views into the shader data, so they never sit in push data; the
+    // layout serves every cursor (a start that disagrees with PushStartFor translates the shader again for every draw).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HeapViewsKeepTheShaderDataOutOfPushDataAtEveryCursor(bool atTop)
+    {
+        var layout = BindingLayout.Allocate(new ShaderResourceInfo { HeapViewCount = 1 }, [0, 1], false, false, false, pushDataAtTop: atTop);
+        Assert.False(layout.UsesPushData);
+        Assert.NotNull(layout.Find(DescriptorBindingKind.ShaderData));
+        Assert.Equal(layout.PushDataStartDword, layout.PushStartFor(0));
+        Assert.Equal(layout.PushDataStartDword, layout.PushStartFor(20));
+    }
+
     // Data placed at the top of the push range takes one place for every cursor it fits above (a vertex stage after pixel
     // stages of different sizes) and the shader data block above that, exactly where the cursor's own place would not fit; each
     // layout validates from its own allocation cursor.

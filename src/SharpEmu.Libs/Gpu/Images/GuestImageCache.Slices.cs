@@ -160,12 +160,15 @@ public sealed partial class GuestImageCache
         {
             foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
             {
-                if (IsStencilPlaneRecordFor(candidate, request))
-                {
-                    result = candidate;
-                    return true;
-                }
+                TakeNewerStencilPlaneRecord(candidate, request, ref result);
             }
+
+            if (result.IsValid && _slots[result].DepthOwner.IsValid)
+            {
+                return true;
+            }
+
+            result = ResourceSlotIdentifier.Invalid;
         }
 
         if (request.Role == ImageRole.ColorTarget && request.Description.DccSliceSize is var targetSliceSize and not 0 &&
@@ -179,7 +182,8 @@ public sealed partial class GuestImageCache
             var candidates = CollectImagesInRange(request.Description.Data.Address, request.Description.Data.Size);
             foreach (var candidate in candidates)
             {
-                if (HasSameBacking(_slots[candidate].Description, request.Description, exactFormat))
+                if (HasSameBacking(_slots[candidate].Description, request.Description, exactFormat) &&
+                    (!result.IsValid || !PrefersLevelsOf(_slots[result], _slots[candidate], request)))
                 {
                     result = candidate;
                 }

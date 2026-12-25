@@ -378,7 +378,9 @@ internal sealed class PipelineTestGuest
         Compiler = new FakeShaderCompiler(compile);
         // The fixture captures a header when it is looked up, so tests may still edit it after registering the program.
         Registry = new ShaderHeaderRegistry(Context, code => _headers.TryGetValue(code, out var header) ? Snapshot(header) : null, _ => null);
-        Programs = new ShaderProgramCache(Context, Compiler, Host);
+        // A test that loads a prewarm list prepares its records on its own thread (PrefetchStage): background workers would
+        // translate them beside the stream's own lookups.
+        Programs = new ShaderProgramCache(Context, Compiler, Host) { PrefetchWorkersDisabled = true };
     }
 
     public FakeCpuMemory Memory { get; }

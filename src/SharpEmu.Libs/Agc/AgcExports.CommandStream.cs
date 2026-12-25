@@ -209,6 +209,9 @@ public static partial class AgcExports
         internal IndirectArgumentWindow? IndirectArguments => _executor?.IndirectArguments;
         internal PendingGpuWrites? PendingWrites => _executor?.PendingWrites;
 
+        internal void CancelProgramPrefetch() => _pipelines?.Programs.CancelPrefetch();
+        internal void StopProgramPrefetch() => _pipelines?.Programs.StopPrefetch();
+
         internal SubmittedVertexData? FindSubmittedVertexData(VertexInputInfo input)
         {
             var snapshot = _current?.CurrentVertexSnapshot;

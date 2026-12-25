@@ -256,7 +256,7 @@ public sealed partial class ShaderResourcePlan
         int dynamicUserData = -1, BufferDescriptorNormalizer? normalizeBufferDescriptor = null,
         ImageDescriptorNormalizer? normalizeImageDescriptor = null, Func<long>? imageNormalizationVersion = null,
         StableImageDescriptorLimits stableImageLimits = default, bool? scalarDataOnDevice = null,
-        bool? deviceRecordCounts = null, bool? runtimeImageSwizzles = null, bool preferHeapRecords = false)
+        bool? deviceRecordCounts = null, bool? runtimeImageSwizzles = null, bool preferHeapRecords = false, bool allDeviceWords = false)
     {
         // Mesh system inputs are not uniform user data, even when a GS pointer occupies s0:s1.
         var graph = ScalarGraphDiskCache.Build(program, userDataBase, userDataCount, fixedFunctionVertexLoads, waveSize,
@@ -268,7 +268,8 @@ public sealed partial class ShaderResourcePlan
             ImageNormalizationVersion = imageNormalizationVersion,
         };
         plan.DeviceRecordCounts = (deviceRecordCounts ?? DeviceRecordCountPlan.Enabled) ? DeviceRecordCountPlan.Create(graph, stage) : null;
-        var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts);
+        var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts,
+            allDeviceWords, bindlessHeap);
         var memo = new Dictionary<ScalarValue, ScalarValue>();
         ScalarValue Rewrite(ScalarValue value) => graph.Substitute(value, reads.Replacements, memo);
         ScalarValue RewriteRead(ScalarValue read)
@@ -324,6 +325,15 @@ public sealed partial class ShaderResourcePlan
             plan.Info.UsesDeviceAddresses = true;
             plan.Info.WritesDeviceAddresses = true;
         }
+        // A dispatch of a program without device addresses or a heap can replay its recording, which the host words of its table
+        // allow (RenderRecorder.UnreplayableReason): it keeps them. Any other program is planned again with every word the host
+        // does not bind with left to the shader, so none of them waits for the GPU to write it.
+        if (!allDeviceWords && stage == ShaderStage.Compute && (scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled) &&
+            plan.TableReads.Count != 0 && (plan.Info.UsesDeviceAddresses || plan.HeapRecordSources.Count != 0))
+            return Extract(program, stage, hash, userDataBase, userDataCount, fixedFunctionVertexLoads, beforeResourceTracking, waveSize,
+                bindlessNullDescriptors, bindlessHeap, callRecords, callMarks, dynamicUserData, normalizeBufferDescriptor,
+                normalizeImageDescriptor, imageNormalizationVersion, stableImageLimits, scalarDataOnDevice, deviceRecordCounts,
+                runtimeImageSwizzles, preferHeapRecords, allDeviceWords: true);
         // A program with shader calls, or a program with many device-address dwords (CompactMemoryAccessPolicy),
         // reads device addresses without branches; an access it does not make reads the host's fallback address.
         if (plan.Info.UsesDeviceAddresses &&

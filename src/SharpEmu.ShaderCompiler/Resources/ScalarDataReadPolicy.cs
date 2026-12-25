@@ -9,5 +9,5 @@ namespace SharpEmu.ShaderCompiler.Resources;
 public static class ScalarDataReadPolicy
 {
     public static bool Enabled { get; } = Environment.GetEnvironmentVariable("SHARPEMU_GPU_SCALAR_DATA") != "0";
-    public const uint CacheIdentity = 0x53445201;
+    public const uint CacheIdentity = 0x53445202;
 }

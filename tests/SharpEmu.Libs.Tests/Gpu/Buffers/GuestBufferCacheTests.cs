@@ -2041,6 +2041,59 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A shader's stores to a page without a buffer reach guest memory before the page gets one: whole words, single bytes and
+    // the later of two stores to one word. On a page the GPU wrote since they go into its buffer.
+    [Fact]
+    public void ProcessFaultBuffer_PutsTheStoresToAPageWithoutABufferIntoIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address, Enumerable.Repeat((byte)0x80, 0x10000).ToArray());
+        var written = address + 0x8000;
+        harness.Worker.Run(() =>
+        {
+            var (target, targetOffset) = harness.Cache.ObtainBuffer(written, 0x1000, isWritten: true);
+            target.Fill(targetOffset, 0x1000, 0xCAFEF00D);
+        });
+        (ulong Address, uint Value, uint Mask)[] stores =
+            [(address, 1, uint.MaxValue), (address + 4, 0x0000AB00, 0x0000FF00), (address, 2, uint.MaxValue), (written, 3, uint.MaxValue)];
+        var list = new uint[4 + 4 * stores.Length];
+        list[0] = (uint)stores.Length;
+        for (var index = 0; index < stores.Length; index++)
+        {
+            list[4 + 4 * index] = (uint)stores[index].Address;
+            list[5 + 4 * index] = (uint)(stores[index].Address >> 32);
+            list[6 + 4 * index] = stores[index].Value;
+            list[7 + 4 * index] = stores[index].Mask;
+        }
+
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(list.AsSpan()).ToArray();
+        harness.Worker.Run(() =>
+        {
+            var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+            var offset = staging.Copy(bytes, 4);
+            harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, offset, harness.Cache.KeptStoreOffset,
+                (ulong)bytes.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Cache.ProcessFaultBuffer();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+
+        var (buffer, start) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x1000, isWritten: false));
+        var page = harness.ReadBack(buffer, start, 12);
+        Assert.Equal(2u, BitConverter.ToUInt32(page, 0));
+        Assert.Equal(0x8080AB80u, BitConverter.ToUInt32(page, 4));
+        Assert.Equal(0x80808080u, BitConverter.ToUInt32(page, 8));
+        var (kept, keptStart) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(written, 0x1000, isWritten: false));
+        var keptPage = harness.ReadBack(kept, keptStart, 8);
+        Assert.Equal(3u, BitConverter.ToUInt32(keptPage, 0));
+        Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(keptPage, 4));
+        Assert.All(harness.ReadBack(harness.Cache.FaultBuffer, harness.Cache.KeptStoreOffset, 4), value => Assert.Equal(0, value));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void ProcessFaultBuffer_BringsInTheWindowAroundAFaultedPage()
     {
