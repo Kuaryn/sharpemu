@@ -186,7 +186,7 @@ public sealed partial class GuestImageCache
         }
     }
 
-    private void ReleaseImage(ResourceSlotIdentifier imageIdentifier)
+    private void ReleaseImage(ResourceSlotIdentifier imageIdentifier, bool discardBacking = false)
     {
         var image = _slots[imageIdentifier];
         TraceVolumeState("release", image, ImageRequest.Refresh(image.Description, ImageRole.Texture));
@@ -196,7 +196,7 @@ public sealed partial class GuestImageCache
             image.ClearGpuModified();
         }
 
-        DeleteImage(imageIdentifier);
+        DeleteImage(imageIdentifier, discardBacking);
     }
 
     private void ParkOrReleaseImage(ResourceSlotIdentifier imageIdentifier)
@@ -214,6 +214,7 @@ public sealed partial class GuestImageCache
         image.Parked = true;
         BumpStateEpoch();
         image.ParkedTick = _collectionTick;
+        image.ParkedAtMilliseconds = Environment.TickCount64;
         _parked.Add(imageIdentifier);
     }
 
@@ -249,7 +250,14 @@ public sealed partial class GuestImageCache
         return false;
     }
 
-    private void ExpireParkedImages(ulong tick)
+    internal void ExpireParkedImagesForTest(ulong tick, long now, bool nearBudget)
+    {
+        using var held = _lock.Hold();
+        _nearBudget = nearBudget;
+        ExpireParkedImages(tick, now);
+    }
+
+    private void ExpireParkedImages(ulong tick, long now)
     {
         for (var index = _parked.Count - 1; index >= 0; index--)
         {
@@ -261,7 +269,9 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
-            if (tick - Math.Min(tick, image.ParkedTick) <= ParkedFramesBeforeRemoval && _parked.Count <= ParkedImageLimit)
+            var expired = tick - Math.Min(tick, image.ParkedTick) > ParkedFramesBeforeRemoval ||
+                (_nearBudget && now - image.ParkedAtMilliseconds >= ParkedMillisecondsNearBudget);
+            if (!expired && _parked.Count <= ParkedImageLimit)
             {
                 continue;
             }
@@ -269,7 +279,7 @@ public sealed partial class GuestImageCache
             _parked.RemoveAt(index);
             Interlocked.Increment(ref _parkExpiries);
             image.Parked = false;
-            ReleaseImage(imageIdentifier);
+            ReleaseImage(imageIdentifier, discardBacking: _nearBudget);
         }
     }
 
@@ -288,6 +298,11 @@ public sealed partial class GuestImageCache
         image.TouchResidency();
         if (image.Registered)
         {
+            if (image.MovedOutIdle && _systemMemoryImages.Add(image.RegistrationSlot))
+            {
+                _nextMigrationTick = 0;
+            }
+
             // The first use in a frame keeps the frame of the use before it: an image used in each of the two frames before
             // the current one is a recurring alias (UsedThisFrameForOverlap).
             var lastUse = _recencyQueue.GetLastUseTick(image.RecencyEntryIndex);
@@ -471,6 +486,8 @@ public sealed partial class GuestImageCache
 
     private const ulong CpuReadbackFrames = 1;
     private const ulong SmallReadbackBytes = 256;
+    // Longer than the pause of a bank in a ring of per-frame banks, which writes on.
+    private const ulong ReadbackRestartFrames = 3;
 
     // A thread of the guest reads a linear image as it lies. Of the tiled ones it reads the few texels of a result, such as the light of a captured sky.
     private static bool MayReadOnCpu(CachedImage image)
@@ -487,10 +504,14 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        if (cpuWritten || !image.HasReadbackWindow)
+        // An image the GPU takes up again after a pause starts over like a new one: the guest must not read the bytes
+        // from before the pause.
+        if (cpuWritten || !image.HasReadbackWindow || _collectionTick - image.LastLinearWriteFrame > ReadbackRestartFrames)
         {
             image.ReadbackUntilFrame = _collectionTick + CpuReadbackFrames;
         }
+
+        image.LastLinearWriteFrame = _collectionTick;
 
         if (image.Description.IsTiled || image.Description.Data.Size <= SmallReadbackBytes || _collectionTick <= image.ReadbackUntilFrame)
         {

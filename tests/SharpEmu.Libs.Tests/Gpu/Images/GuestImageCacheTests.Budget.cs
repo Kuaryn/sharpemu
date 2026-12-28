@@ -130,6 +130,110 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void BudgetRetirementCoversAShortageOfManySmallTextures()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const int count = 40;
+        var address = harness.MapBacked(count * 0x4000, ReadWrite);
+        var textures = new SharpEmu.Libs.Gpu.Buffers.ResourceSlotIdentifier[count];
+        for (var index = 0; index < count; index++)
+        {
+            var request = Color32(address + (ulong)index * 0x4000);
+            textures[index] = harness.Acquire(ref request);
+        }
+
+        harness.Worker.Run(() =>
+        {
+            var cache = harness.Images;
+            var backing = harness.Image(textures[0]).Backing;
+            cache.ResetRecency(textures, 100);
+            Assert.Equal(count * backing.AllocationSize, cache.RetireColdTextures(backing.MemoryHeap, ulong.MaxValue, 5));
+        });
+        harness.Finish();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // A frame of a world load takes seconds: near the budget a parked image goes after a second, not after eight frames.
+    [Fact]
+    public void AParkedImageIsReleasedAfterASecondNearTheBudget()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const uint width = 128;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var filled = LinearRequest(address, width * width * 4, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+            new Extent3D(width, width, 1), 1, 4, 1);
+        var id = harness.Acquire(ref filled);
+        AgeBeyondTheRemovalWindow(harness, id);
+        var inside = LinearRequest(address + 0x8000, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+            new Extent3D(64, 64, 1), 1, 4, 1);
+        harness.Acquire(ref inside);
+        var image = harness.Image(id);
+        Assert.True(image.Parked);
+        var (tick, parkedAt) = (image.ParkedTick, image.ParkedAtMilliseconds);
+
+        harness.Worker.Run(() => harness.Images.ExpireParkedImagesForTest(tick, parkedAt + 5000, nearBudget: false));
+        Assert.True(image.Parked);
+        harness.Worker.Run(() => harness.Images.ExpireParkedImagesForTest(tick, parkedAt + 500, nearBudget: true));
+        Assert.True(image.Parked);
+        harness.Worker.Run(() => harness.Images.ExpireParkedImagesForTest(tick, parkedAt + 1000, nearBudget: true));
+        Assert.False(image.Registered);
+
+        harness.Shutdown();
+    }
+
+    // Near the budget a target the title stopped using makes room for what the frame reads: only the GPU has its contents,
+    // so it moves to system memory, and its next use brings it back.
+    [Fact]
+    public void AnUnusedTargetMovesToSystemMemoryAndReturnsOnItsNextUse()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var idleRequest = AsColorTarget(Color32(address));
+        var usedRequest = AsColorTarget(Color32(address + 0x4000));
+        var cleanRequest = Color32(address + 0x8000);
+        var idle = harness.Find(ref idleRequest);
+        var used = harness.Find(ref usedRequest);
+        var clean = harness.Acquire(ref cleanRequest);
+        ClearColor(harness, idle, 0x12345678);
+        ClearColor(harness, used, 0x9ABCDEF0);
+        var image = harness.Image(idle);   // looking it up again would count as a use
+        harness.Finish();
+        var worker = idleRequest;
+        Assert.True(harness.Images.TryFindImageForSlice(ref worker, false, out _));
+
+        harness.Worker.Run(() =>
+        {
+            harness.Images.ResetRecency([idle, clean], 100);
+            harness.Images.MoveIdleTargetsOutForTest(ulong.MaxValue, 100);
+        });
+        harness.Finish();
+        Assert.True(image.Backing.InSystemMemory);
+        Assert.False(harness.Image(used).Backing.InSystemMemory);
+        Assert.False(harness.Image(clean).Backing.InSystemMemory);
+
+        // It stays there while nothing uses it.
+        harness.Worker.Run(() => harness.Images.ManageDeviceMemoryForTest(101));
+        Assert.True(image.Backing.InSystemMemory);
+
+        Assert.Equal(Bytes(0x12345678u), harness.ReadImageBytes(image));
+        // A recording worker cannot move it and leaves its use to the render thread.
+        worker = idleRequest;
+        Assert.False(harness.Images.TryFindImageForSlice(ref worker, false, out _));
+        // The lookup itself brings it back: the pass that uses it must not run on system memory.
+        Assert.Equal(idle, harness.Find(ref idleRequest));
+        Assert.False(image.Backing.InSystemMemory);
+        harness.Worker.Run(() => harness.Images.ManageDeviceMemoryForTest(102));
+        harness.Finish();
+        Assert.False(image.Backing.InSystemMemory);
+        Assert.True(image.IsGpuModified);
+        Assert.Equal(Bytes(0x12345678u), harness.ReadImageBytes(image));
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Fact]
     public void BudgetRetirementStopsAtTheTargetAndPreservesOwners()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
