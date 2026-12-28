@@ -163,12 +163,15 @@ public sealed partial class GuestImageCache
         {
             foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
             {
-                if (IsStencilPlaneRecordFor(candidate, request))
-                {
-                    result = candidate;
-                    return true;
-                }
+                TakeNewerStencilPlaneRecord(candidate, request, ref result);
             }
+
+            if (result.IsValid && _slots[result].DepthOwner.IsValid)
+            {
+                return true;
+            }
+
+            result = ResourceSlotIdentifier.Invalid;
         }
 
         if (request.Role == ImageRole.ColorTarget && request.Description.DccSliceSize is var targetSliceSize and not 0 &&
